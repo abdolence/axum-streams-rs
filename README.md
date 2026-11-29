@@ -85,8 +85,7 @@ Both write items one after another with nothing between them, unless a delimiter
 - `with_separator` writes the delimiter between items (`a\nb`).
 
 Items are not escaped, so an item that holds the delimiter is split in two when the body is decoded.
-Without a delimiter there is nothing to split on, so a body is read in frames of `max_obj_len` bytes
-(one MiB by default).
+Without a delimiter there is nothing to split on, so a body is read in frames of `max_obj_len` bytes.
 
 Bytes items are anything that implements `AsRef<[u8]>`, such as `Bytes` and `Vec<u8>`. The response
 `Content-Type` is `application/octet-stream` unless `StreamBodyAsOptions::content_type` sets another:
