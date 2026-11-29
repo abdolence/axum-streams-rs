@@ -386,7 +386,7 @@ fn is_limit_tripped(err: &StreamError) -> bool {
         return false;
     }
 
-    err.source()
+    std::error::Error::source(err)
         .and_then(|source| source.downcast_ref::<std::io::Error>())
         .and_then(|io_err| io_err.get_ref())
         .is_some_and(|inner| inner.is::<LimitTripped>())
