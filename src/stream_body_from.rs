@@ -281,8 +281,8 @@ impl IntoResponse for StreamBodyFromRejection {
 /// A request body decoded into a stream of items.
 ///
 /// Use one of the format aliases rather than naming this directly: `JsonNlStreamFrom`,
-/// `JsonArrayStreamFrom`, `CsvStreamFrom`, `ProtobufStreamFrom`, `ArrowIpcStreamFrom`. Each
-/// carries a worked example.
+/// `JsonArrayStreamFrom`, `CsvStreamFrom`, `ProtobufStreamFrom`, `ArrowIpcStreamFrom`,
+/// `BytesStreamFrom` and `TextStreamFrom`. Each carries a worked example.
 ///
 /// Note that a route taking one needs `.layer(DefaultBodyLimit::disable())`: a streaming upload
 /// is exactly what axum's default body limit exists to stop, so a route that wants one has to
@@ -418,6 +418,10 @@ where
                 .and_then(|value| value.to_str().ok());
 
             match raw {
+                // RFC 9110 section 8.3: a body with no `Content-Type` may be treated as
+                // `application/octet-stream`, so only a format that takes that type takes it.
+                None if format
+                    .accepts_content_type(&ContentType::parse("application/octet-stream")) => {}
                 None => {
                     return Err(StreamBodyFromRejection::MissingContentType {
                         expected: format.default_content_type(),

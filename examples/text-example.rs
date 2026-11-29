@@ -2,7 +2,7 @@ use axum::response::IntoResponse;
 use axum::routing::*;
 use axum::Router;
 
-use futures::prelude::*;
+use futures::{stream, Stream};
 use tokio::net::TcpListener;
 use tokio_stream::StreamExt;
 
@@ -20,15 +20,23 @@ fn source_test_stream() -> impl Stream<Item = String> {
 async fn test_text_stream() -> impl IntoResponse {
     StreamBodyAsOptions::new()
         .content_type(HttpHeaderValue::from_static("text/plain; charset=utf-8"))
-        .text(source_test_stream());
+        .text(source_test_stream())
+}
+
+async fn test_delimited_text_stream() -> impl IntoResponse {
+    // `StreamBodyAs::text` writes the lines undelimited; a delimiter needs a configured format
+    StreamBodyAs::new(
+        TextStreamFormat::new().with_delimiter("\n"),
+        source_test_stream().map(Ok::<_, axum::Error>),
+    )
 }
 
 #[tokio::main]
 async fn main() {
     // build our application with a route
     let app = Router::new()
-        // `GET /` goes to `root`
-        .route("/text-stream", get(test_text_stream));
+        .route("/text-stream", get(test_text_stream))
+        .route("/delimited-text-stream", get(test_delimited_text_stream));
 
     let listener = TcpListener::bind("127.0.0.1:8080").await.unwrap();
 

@@ -19,7 +19,7 @@ jobs:
           components: rustfmt, clippy
       - run: cargo fmt -- --check
       - run: |
-          for features in "--all-features" "--no-default-features" "--features bytes" "--features text" "--features json"; do
-            cargo clippy $features -- -Dwarnings
+          for features in "--all-features" "--no-default-features" "--features bytes" "--features text" "--features json" "--features csv" "--features protobuf" "--features arrow" "--features tracing"; do
+            cargo clippy --all-targets $features -- -Dwarnings
             cargo test $features
           done

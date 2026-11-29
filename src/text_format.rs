@@ -1,18 +1,12 @@
-//! Raw UTF-8 text responses.
-//!
-//! The format itself lives in [`http_streams_core`] and is re-exported here unchanged, so that
-//! this crate and `reqwest-streams` produce byte-identical bodies from one implementation.
-//! What remains here is the [`StreamingFormat`] shim — that trait names [`axum::Error`], which
-//! core cannot — and the response headers, which are an HTTP concern rather than a framing one.
-
 use crate::stream_body_as::StreamBodyAsOptions;
-use crate::stream_encoding::encode_items;
+use crate::stream_encoding::{content_type_headers, encode_items};
 use crate::stream_format::StreamingFormat;
 use crate::StreamBodyAs;
 use futures::stream::BoxStream;
 use futures::Stream;
 use futures::StreamExt;
 use http::HeaderMap;
+use http_streams_core::StreamFormat;
 
 pub use http_streams_core::TextStreamFormat;
 
@@ -26,18 +20,11 @@ impl StreamingFormat<String> for TextStreamFormat {
     }
 
     fn http_response_headers(&self, options: &StreamBodyAsOptions) -> Option<HeaderMap> {
-        let mut header_map = HeaderMap::new();
-        header_map.insert(
-            http::header::CONTENT_TYPE,
-            options.content_type.clone().unwrap_or_else(|| {
-                http::header::HeaderValue::from_static("text/plain; charset=utf-8")
-            }),
-        );
-        Some(header_map)
+        content_type_headers(self, options)
     }
 
     fn format_name(&self) -> Option<&str> {
-        Some("text")
+        Some(StreamFormat::format_name(self))
     }
 }
 impl<'a> StreamBodyAs<'a> {
@@ -84,11 +71,8 @@ impl StreamBodyAsOptions {
 /// A request body of UTF-8 text, decoded into a stream of `String`.
 ///
 /// Only `text/plain` is accepted. A frame that is not valid UTF-8 is reported as an error item and
-/// the stream carries on with the next frame.
-///
-/// With no delimiter there is nothing to split on, so the body arrives in frames of at most
-/// `max_obj_len` bytes ([`DEFAULT_MAX_OBJ_LEN`](crate::DEFAULT_MAX_OBJ_LEN) unless configured),
-/// the last one holding whatever is left. To split on a delimiter, attach the format to the route:
+/// the stream carries on with the next frame. How the body is split into items is set by
+/// [`TextStreamFormat`]; to split on a delimiter, attach the format to the route:
 ///
 /// ```rust,no_run
 /// use axum::extract::DefaultBodyLimit;

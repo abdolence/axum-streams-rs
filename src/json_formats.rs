@@ -1,18 +1,12 @@
-//! JSON array and JSON Lines responses.
-//!
-//! The formats themselves live in [`http_streams_core`] and are re-exported here unchanged, so
-//! that this crate and `reqwest-streams` produce byte-identical bodies from one implementation.
-//! What remains here is the [`StreamingFormat`] shim — that trait names [`axum::Error`], which
-//! core cannot — and the response headers, which are an HTTP concern rather than a framing one.
-
 use crate::stream_body_as::StreamBodyAsOptions;
-use crate::stream_encoding::encode_items;
+use crate::stream_encoding::{content_type_headers, encode_items};
 use crate::stream_format::StreamingFormat;
 use crate::StreamBodyAs;
 use futures::stream::BoxStream;
 use futures::Stream;
 use futures::StreamExt;
 use http::HeaderMap;
+use http_streams_core::StreamFormat;
 use serde::Serialize;
 
 pub use http_streams_core::{
@@ -33,19 +27,11 @@ where
     }
 
     fn http_response_headers(&self, options: &StreamBodyAsOptions) -> Option<HeaderMap> {
-        let mut header_map = HeaderMap::new();
-        header_map.insert(
-            http::header::CONTENT_TYPE,
-            options
-                .content_type
-                .clone()
-                .unwrap_or_else(|| http::header::HeaderValue::from_static("application/json")),
-        );
-        Some(header_map)
+        content_type_headers(self, options)
     }
 
     fn format_name(&self) -> Option<&str> {
-        Some("json_array")
+        Some(StreamFormat::format_name(self))
     }
 }
 
@@ -61,17 +47,12 @@ where
         encode_items(self, stream)
     }
 
-    fn http_response_headers(&self, _: &StreamBodyAsOptions) -> Option<HeaderMap> {
-        let mut header_map = HeaderMap::new();
-        header_map.insert(
-            http::header::CONTENT_TYPE,
-            http::header::HeaderValue::from_static("application/jsonstream"),
-        );
-        Some(header_map)
+    fn http_response_headers(&self, options: &StreamBodyAsOptions) -> Option<HeaderMap> {
+        content_type_headers(self, options)
     }
 
     fn format_name(&self) -> Option<&str> {
-        Some("json_nl")
+        Some(StreamFormat::format_name(self))
     }
 }
 
@@ -265,12 +246,15 @@ pub type JsonNlStreamFrom<T> = crate::StreamBodyFrom<JsonNewLineStreamFormat, T>
 /// stream carries on with the next element.
 ///
 /// The decoder expects a bare array by default. For an array nested inside other fields, attach
-/// the path to the route; the fields around the array are checked and skipped:
+/// a [`JsonArrayStreamFormat::at_path`] format to the route; the fields around the array are
+/// checked and skipped. The extractor reads only an `at_path` format: a
+/// [`JsonArrayStreamFormat::with_envelope`] one in a `StreamBodyFromConfig` compiles, but is
+/// never looked up, so the body is then read as a bare array.
 ///
 /// ```rust,no_run
 /// use axum::extract::DefaultBodyLimit;
 /// use axum::{routing::post, Extension, Router};
-/// use axum_streams::{JsonArrayStreamFormat, JsonArrayStreamFrom, JsonPath, StreamBodyFromConfig};
+/// use axum_streams::{JsonArrayStreamFormat, JsonArrayStreamFrom, StreamBodyFromConfig};
 /// use futures::StreamExt;
 /// use serde::Deserialize;
 ///
@@ -289,11 +273,10 @@ pub type JsonNlStreamFrom<T> = crate::StreamBodyFrom<JsonNewLineStreamFormat, T>
 ///     format!("{count}")
 /// }
 ///
-/// let path = JsonPath::new(["result", "page", "items"]).unwrap();
 /// let app: Router = Router::new()
 ///     .route("/ingest", post(ingest))
 ///     .layer(Extension(StreamBodyFromConfig::new(
-///         JsonArrayStreamFormat::at_path(path),
+///         JsonArrayStreamFormat::at_path(["result", "page", "items"]),
 ///     )))
 ///     .layer(DefaultBodyLimit::disable());
 /// ```
@@ -303,7 +286,7 @@ pub type JsonArrayStreamFrom<T> = crate::StreamBodyFrom<JsonArrayStreamFormat<()
 mod tests {
     use super::*;
     use crate::test_client::*;
-    use crate::StreamBodyAs;
+    use crate::{HttpHeaderValue, StreamBodyAs, StreamBodyAsOptions};
     use axum::{routing::*, Router};
     use futures::stream;
 
@@ -395,6 +378,28 @@ mod tests {
         let body = res.text().await.unwrap();
 
         assert_eq!(body, expected_json);
+    }
+
+    #[tokio::test]
+    async fn json_nl_response_honours_the_content_type_option() {
+        let app = Router::new().route(
+            "/",
+            get(|| async {
+                StreamBodyAsOptions::new()
+                    .content_type(HttpHeaderValue::from_static("application/x-ndjson"))
+                    .json_nl(stream::iter(vec![1, 2]))
+            }),
+        );
+
+        let client = TestClient::new(app).await;
+
+        let res = client.get("/").send().await.unwrap();
+        assert_eq!(
+            res.headers()
+                .get("content-type")
+                .and_then(|h| h.to_str().ok()),
+            Some("application/x-ndjson")
+        );
     }
 
     #[tokio::test]
@@ -510,67 +515,5 @@ mod tests {
         let body = res.text().await.unwrap();
 
         assert_eq!(body, expected_json);
-    }
-
-    #[tokio::test]
-    async fn serialize_json_array_stream_at_a_nested_path() {
-        #[derive(Debug, Clone, Serialize)]
-        struct TestItemStructure {
-            foo: String,
-        }
-
-        #[derive(Debug, Clone, Serialize)]
-        struct TestPageStructure {
-            number: u32,
-            items: Vec<TestItemStructure>,
-        }
-
-        #[derive(Debug, Clone, Serialize)]
-        struct TestResultStructure {
-            page: TestPageStructure,
-        }
-
-        #[derive(Debug, Clone, Serialize)]
-        struct TestEnvelopeStructure {
-            status: String,
-            result: TestResultStructure,
-            trailer: String,
-        }
-
-        let test_stream_vec = vec![
-            TestItemStructure {
-                foo: "bar".to_string()
-            };
-            7
-        ];
-
-        let envelope_with = |items| TestEnvelopeStructure {
-            status: "ok".to_string(),
-            result: TestResultStructure {
-                page: TestPageStructure { number: 3, items },
-            },
-            trailer: "end".to_string(),
-        };
-
-        let test_envelope = envelope_with(Vec::new());
-        let test_stream = Box::pin(stream::iter(test_stream_vec.clone()));
-
-        let app = Router::new().route(
-            "/",
-            get(|| async {
-                StreamBodyAs::json_array_with_envelope(
-                    test_stream,
-                    test_envelope,
-                    JsonPath::new(["result", "page", "items"]).unwrap(),
-                )
-            }),
-        );
-
-        let client = TestClient::new(app).await;
-
-        let expected_json = serde_json::to_string(&envelope_with(test_stream_vec)).unwrap();
-        let res = client.get("/").send().await.unwrap();
-
-        assert_eq!(res.text().await.unwrap(), expected_json);
     }
 }

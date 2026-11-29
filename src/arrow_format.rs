@@ -6,7 +6,7 @@
 //! core cannot — and the response headers, which are an HTTP concern rather than a framing one.
 
 use crate::stream_body_as::StreamBodyAsOptions;
-use crate::stream_encoding::encode_items;
+use crate::stream_encoding::{content_type_headers, encode_items};
 use crate::stream_format::StreamingFormat;
 use crate::StreamBodyAs;
 use arrow::array::RecordBatch;
@@ -16,6 +16,7 @@ use futures::stream::BoxStream;
 use futures::Stream;
 use futures::StreamExt;
 use http::HeaderMap;
+use http_streams_core::StreamFormat;
 
 pub use http_streams_core::ArrowRecordBatchIpcStreamFormat;
 
@@ -29,18 +30,11 @@ impl StreamingFormat<RecordBatch> for ArrowRecordBatchIpcStreamFormat {
     }
 
     fn http_response_headers(&self, options: &StreamBodyAsOptions) -> Option<HeaderMap> {
-        let mut header_map = HeaderMap::new();
-        header_map.insert(
-            http::header::CONTENT_TYPE,
-            options.content_type.clone().unwrap_or_else(|| {
-                http::header::HeaderValue::from_static("application/vnd.apache.arrow.stream")
-            }),
-        );
-        Some(header_map)
+        content_type_headers(self, options)
     }
 
     fn format_name(&self) -> Option<&str> {
-        Some("arrow")
+        Some(StreamFormat::format_name(self))
     }
 }
 impl<'a> crate::StreamBodyAs<'a> {

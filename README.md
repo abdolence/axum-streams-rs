@@ -85,6 +85,8 @@ Both write items one after another with nothing between them, unless a delimiter
 - `with_separator` writes the delimiter between items (`a\nb`).
 
 Items are not escaped, so an item that holds the delimiter is split in two when the body is decoded.
+Without a delimiter there is nothing to split on, so a body is read in frames of `max_obj_len` bytes
+(one MiB by default).
 
 Bytes items are anything that implements `AsRef<[u8]>`, such as `Bytes` and `Vec<u8>`. The response
 `Content-Type` is `application/octet-stream` unless `StreamBodyAsOptions::content_type` sets another:
@@ -110,7 +112,7 @@ async fn test_delimited_text_stream() -> impl IntoResponse {
 }
 ```
 
-Full example available [here](examples/bytes-text-example.rs).
+Full examples available for [bytes](examples/bytes-example.rs) and [text](examples/text-example.rs).
 
 ## Receiving a streamed request body
 
@@ -141,11 +143,9 @@ let app = Router::new()
 There is one alias per format: `JsonNlStreamFrom`, `JsonArrayStreamFrom`, `CsvStreamFrom`,
 `ProtobufStreamFrom`, `ArrowIpcStreamFrom`, `BytesStreamFrom` and `TextStreamFrom`.
 
-`BytesStreamFrom` yields `Bytes` and accepts any `Content-Type`, and `TextStreamFrom` yields `String`
-and accepts `text/plain`. Without a delimiter there is nothing to split on, so the body arrives in
-frames of `max_obj_len` bytes (one MiB by default) and the last frame is whatever is left. To split
-on a delimiter, attach a configured format to the route as described under
-[Configuring the format](#configuring-the-format):
+`BytesStreamFrom` yields `Bytes` and accepts any `Content-Type`, or none. `TextStreamFrom` yields
+`String` and accepts `text/plain` in UTF-8. To split on a delimiter, attach a configured format to
+the route as described under [Configuring the format](#configuring-the-format):
 
 ```rust
 Router::new()
@@ -191,7 +191,7 @@ A JSON array nested inside other fields is read the same way, with the path of i
 Router::new()
     .route("/ingest", post(ingest))
     .layer(Extension(StreamBodyFromConfig::new(
-        JsonArrayStreamFormat::at_path(JsonPath::new(["result", "page", "items"])?),
+        JsonArrayStreamFormat::at_path(["result", "page", "items"]),
     )))
 ```
 
@@ -382,14 +382,14 @@ struct MyItem {
 And use `json_array_with_envelope` instead of `json_array`. The array is written in place of the
 envelope's value at that field, so the field can hold an empty `Vec` and no serde attribute is needed.
 
-The array can sit at any depth. Pass the keys from the outermost to the array as a `JsonPath`; a single
-field name is a path of one key:
+The array can sit at any depth. Pass the keys from the outermost to the array; a single field name
+is a path of one key:
 
 ```rust
 StreamBodyAs::json_array_with_envelope(
     source_test_stream(),
     envelope,
-    JsonPath::new(["result", "page", "items"])?,
+    ["result", "page", "items"],
 )
 ```
 

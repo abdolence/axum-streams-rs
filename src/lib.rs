@@ -83,11 +83,9 @@
 //!
 //! # Bytes and text
 //!
-//! The `bytes` and `text` features stream raw bytes and UTF-8 text. Items are written one after
-//! another with nothing between them, unless the format sets a delimiter:
-//! [`BytesStreamFormat::with_delimiter`] writes it after every item, and
-//! [`BytesStreamFormat::with_separator`] between items. Items are not escaped, so an item that
-//! holds the delimiter is split in two when the body is decoded.
+//! The `bytes` and `text` features stream raw bytes and UTF-8 text, written one after another
+//! unless the format sets a delimiter. [`BytesStreamFormat`] documents how items are delimited
+//! and decoded, and [`TextStreamFormat`] is its UTF-8 counterpart.
 //!
 //! `StreamBodyAs::text` writes undelimited text. A delimited text response goes through
 //! [`StreamBodyAs::new`] with a configured [`TextStreamFormat`]:
@@ -109,8 +107,12 @@
 //! # JSON array inside an object
 //!
 //! `StreamBodyAs::json_array_with_envelope` writes the array in place of the envelope's value at
-//! a path of object keys. A single key is a path of its own; for deeper arrays pass a [`JsonPath`],
-//! such as `JsonPath::new(["result", "page", "items"])`.
+//! a path of object keys: `"items"` for a single key, `["result", "page", "items"]` for a nested
+//! one. [`JsonArrayStreamFormat::with_envelope`] documents where the array lands when the
+//! envelope has no value at the path.
+//!
+//! The path parameter of `json_array_with_envelope*` no longer accepts a `&String`: pass a
+//! `&str` or a `String`.
 //!
 //! # Observing stream errors
 //!

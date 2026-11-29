@@ -56,7 +56,7 @@ async fn test_json_array_stream() -> impl IntoResponse {
     StreamBodyAs::json_array_with_envelope(
         source_test_stream(),
         envelope,
-        JsonPath::new(["result", "page", "items"]).unwrap(),
+        ["result", "page", "items"],
     )
 }
 

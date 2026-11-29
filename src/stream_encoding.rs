@@ -8,10 +8,13 @@
 //!
 //! [`StreamingFormat`]: crate::StreamingFormat
 
+use crate::StreamBodyAsOptions;
 use futures::stream::BoxStream;
 use futures::{StreamExt, TryStreamExt};
+use http::header::{HeaderValue, CONTENT_TYPE};
+use http::HeaderMap;
 use http_streams_core::format::StreamFormatEncode;
-use http_streams_core::{encode_stream, StreamError, StreamErrorKind};
+use http_streams_core::{encode_stream, StreamError, StreamErrorKind, StreamFormat};
 
 /// Wraps an [`axum::Error`] so it can travel through the shared pipeline.
 fn into_stream_error(err: axum::Error) -> StreamError {
@@ -50,4 +53,19 @@ where
     encode_stream(source, format.encoder())
         .map_err(into_axum_error)
         .boxed()
+}
+
+/// The response headers of a body encoded by `format`: its `Content-Type`, unless
+/// [`StreamBodyAsOptions::content_type`] overrides it.
+pub(crate) fn content_type_headers(
+    format: &impl StreamFormat,
+    options: &StreamBodyAsOptions,
+) -> Option<HeaderMap> {
+    let content_type = options
+        .content_type
+        .clone()
+        .unwrap_or_else(|| HeaderValue::from_static(format.default_content_type()));
+    let mut headers = HeaderMap::new();
+    headers.insert(CONTENT_TYPE, content_type);
+    Some(headers)
 }
