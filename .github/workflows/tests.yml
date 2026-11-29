@@ -23,3 +23,14 @@ jobs:
             cargo clippy --all-targets $features -- -Dwarnings
             cargo test $features
           done
+  msrv:
+    runs-on: ubuntu-latest
+    env:
+      CARGO_RESOLVER_INCOMPATIBLE_RUST_VERSIONS: fallback
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions-rs/toolchain@v1
+        with:
+          profile: minimal
+          toolchain: "1.88"
+      - run: cargo check --all-features --all-targets
