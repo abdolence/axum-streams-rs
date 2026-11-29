@@ -6,12 +6,13 @@
 
 Library provides HTTP response streaming support for [axum web framework](https://github.com/tokio-rs/axum):
 - JSON array stream format
-  - Support for simple envelopes structures when you need to include your array inside some object (only for first level) 
+  - Support for envelope structures when you need to include your array inside some object, at any nested path
 - JSON lines stream format
 - CSV stream
 - Protobuf len-prefixed stream format
 - Apache Arrow IPC stream format
-- Text stream
+- Bytes stream, optionally delimited
+- Text stream, optionally delimited
 
 This type of responses are useful when you are reading huge stream of objects from some source (such as database, file, etc)
 and want to avoid huge memory allocation.
@@ -21,7 +22,7 @@ and want to avoid huge memory allocation.
 Cargo.toml:
 ```toml
 [dependencies]
-axum-streams = { version = "0.29", features=["json", "csv", "protobuf", "text", "arrow"] }
+axum-streams = { version = "0.31", features=["json", "csv", "protobuf", "bytes", "text", "arrow"] }
 ```
 
 ## Compatibility matrix
@@ -75,6 +76,43 @@ To run example use:
 # cargo run --example json-example --features json
 ```
 
+## Bytes and text
+
+The `bytes` and `text` features provide raw bytes and UTF-8 text streams. `text` enables `bytes`.
+Both write items one after another with nothing between them, unless a delimiter is set:
+
+- `with_delimiter` writes the delimiter after every item (`a\nb\n`);
+- `with_separator` writes the delimiter between items (`a\nb`).
+
+Items are not escaped, so an item that holds the delimiter is split in two when the body is decoded.
+Without a delimiter there is nothing to split on, so a body is read in frames of `max_obj_len` bytes.
+
+Bytes items are anything that implements `AsRef<[u8]>`, such as `Bytes` and `Vec<u8>`. The response
+`Content-Type` is `application/octet-stream` unless `StreamBodyAsOptions::content_type` sets another:
+
+```rust
+async fn test_bytes_stream() -> impl IntoResponse {
+  StreamBodyAs::bytes(
+    BytesStreamFormat::new().with_delimiter("\n"),
+    source_bytes_stream(),
+  )
+}
+```
+
+`StreamBodyAs::text` keeps writing undelimited text. A delimited text response goes through
+`StreamBodyAs::new` with a configured `TextStreamFormat`, which takes a stream of `Result` items:
+
+```rust
+async fn test_delimited_text_stream() -> impl IntoResponse {
+  StreamBodyAs::new(
+    TextStreamFormat::new().with_delimiter("\n"),
+    source_text_stream().map(Ok::<_, axum::Error>),
+  )
+}
+```
+
+Full examples available for [bytes](examples/bytes-example.rs) and [text](examples/text-example.rs).
+
 ## Receiving a streamed request body
 
 The mirror of the response side: an extractor that decodes an upload into a stream of items, so
@@ -102,24 +140,37 @@ let app = Router::new()
 ```
 
 There is one alias per format: `JsonNlStreamFrom`, `JsonArrayStreamFrom`, `CsvStreamFrom`,
-`ProtobufStreamFrom`, `ArrowIpcStreamFrom`. Text has no inbound counterpart, because its framing
-writes no delimiter and cannot be split back into items.
+`ProtobufStreamFrom`, `ArrowIpcStreamFrom`, `BytesStreamFrom` and `TextStreamFrom`.
+
+`BytesStreamFrom` yields `Bytes` and accepts any media type as `Content-Type`, or none.
+`TextStreamFrom` yields `String` and accepts `text/plain` in UTF-8. To split on a delimiter,
+attach a configured format to the route as described under
+[Configuring the format](#configuring-the-format):
+
+```rust
+Router::new()
+    .route("/ingest", post(ingest))
+    .layer(Extension(StreamBodyFromConfig::new(
+        TextStreamFormat::new().with_delimiter("\n"),
+    )))
+```
 
 ### Errors arrive in two places
 
 A rejection has to be decided before any of the body is read, or the handler never gets to
-stream it. So only what is knowable from the headers can be a rejection: an unrecognised or
-missing `Content-Type` gives 415, and a declared `Content-Length` over the configured maximum
-gives 413.
+stream it. So only what is knowable from the headers can be a rejection: an unrecognised,
+malformed or missing `Content-Type` gives 415, and a declared `Content-Length` over the configured
+maximum gives 413.
 
 Everything else reaches the handler as an error item, because by then the handler already owns
 the stream. `StreamBodyFromError` implements `IntoResponse`, so `item?` produces the right
 status, provided the handler has not already begun writing its response.
 
-Whether one bad record ends the stream depends on the format. JSON Lines and CSV frame records
-independently, so a record that fails to deserialise is reported and reading continues. A JSON
-array, protobuf stream or Arrow stream cannot resynchronise after a bad record, so the first one
-ends the stream.
+Whether one bad record ends the stream depends on the format. JSON Lines, CSV, bytes and text frame
+records independently, so a record that fails to decode is reported and reading continues. A JSON
+array element that is valid JSON but does not deserialise is reported the same way. A JSON syntax
+error, a bad protobuf record or a bad Arrow record cannot be resynchronised, so the first one ends
+the stream.
 
 ### Configuring the format
 
@@ -134,9 +185,61 @@ Router::new()
     )))
 ```
 
+A JSON array nested inside other fields is read the same way, with the path of its keys:
+
+```rust
+Router::new()
+    .route("/ingest", post(ingest))
+    .layer(Extension(StreamBodyFromConfig::new(
+        JsonArrayStreamFormat::at_path(["result", "page", "items"]),
+    )))
+```
+
 Without one, the format is built with its defaults. `StreamBodyFromOptions` carries the rest:
 `max_obj_len` (one MiB by default, deliberately not unlimited for a body you did not produce),
 `buf_capacity`, `max_body_len` and `validate_content_type`.
+
+### Reading the envelope around a JSON array
+
+`JsonArrayWithEnvelopeFrom` reads a body whose array sits inside other fields, and returns both
+the array's items and the envelope around them. `items` is a stream of the array's elements, and
+`envelope` is a future of the rest of the body as your own type, which has no field for the array:
+
+```rust
+#[derive(Deserialize)]
+struct UploadedEnvelope {
+    other_field: String,
+    result: UploadedResult,
+}
+
+async fn ingest(
+    JsonArrayWithEnvelopeFrom { mut items, envelope }: JsonArrayWithEnvelopeFrom<UploadedEnvelope, MyItem>,
+) -> Result<String, StreamBodyFromError> {
+    let mut count = 0;
+    while let Some(_item) = items.try_next().await? {
+        count += 1;
+    }
+    let envelope = envelope.await?;
+    Ok(format!("{count} items, {}", envelope.other_field))
+}
+
+Router::new()
+    .route("/ingest", post(ingest))
+    .layer(Extension(StreamBodyFromConfig::new(
+        JsonArrayStreamFormat::at_path(["result", "page", "items"]),
+    )))
+    .layer(DefaultBodyLimit::disable())
+```
+
+The envelope can follow the array in the body, so it is complete only when the items have ended.
+Read `items` to its end first, then await `envelope`. Awaited first, in the task that holds
+`items`, it never resolves. The envelope is held in memory until the body ends, so it counts
+against `max_obj_len`. The
+[rustdoc](https://docs.rs/axum-streams/latest/axum_streams/struct.JsonArrayWithEnvelopeFrom.html)
+lists when `envelope` fails and what a route without a path answers.
+
+The [json-array-complex-structure.rs](examples/json-array-complex-structure.rs) example has the
+complete structs for both directions, and a `curl` line that posts a nested body to it.
 
 ## Need client support?
 There is the same functionality for:
@@ -200,7 +303,7 @@ source stream and serialization errors produced by the format itself:
 Alternatively, enable the `tracing` feature to have the library log them for you:
 
 ```toml
-axum-streams = { version = "0.29", features = ["json", "tracing"] }
+axum-streams = { version = "0.31", features = ["json", "tracing"] }
 ```
 
 Errors are then logged at the `ERROR` level on the `http_streams_core` target, so they can be
@@ -220,7 +323,7 @@ handler can tell you how much of it actually went out. Enable the `tracing` feat
 library report that for you:
 
 ```toml
-axum-streams = { version = "0.29", features = ["json", "tracing"] }
+axum-streams = { version = "0.31", features = ["json", "tracing"] }
 ```
 
 At `INFO` every response reports its totals once, when it ends:
@@ -309,7 +412,6 @@ You need to define both of your structures: envelope and records inside:
 #[derive(Debug, Clone, Deserialize, Serialize)]
 struct MyEnvelopeStructure {
     something_else: String,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
     data: Vec<MyItem>
 }
 
@@ -319,15 +421,49 @@ struct MyItem {
 }
 ```
 
-And use `json_array_with_envelope` instead of `json_array`.
-Have a look at [json-array-complex-structure.rs](examples/json-array-complex-structure.rs) for detail example.
+And use `json_array_with_envelope` instead of `json_array`. The array is written in place of the
+envelope's value at that field, so the field can hold an empty `Vec` and no serde attribute is needed.
 
-The support is limited:
-- Only first level of nesting is supported to avoid complex implementation with performance impact. 
-- You need either remove the target array field from `envelope` structure or use this Serde trick on the field to avoid JSON serialization issues:
+The array can sit at any depth. Pass the keys from the outermost to the array; a single field name
+is a path of one key:
+
 ```rust
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+StreamBodyAs::json_array_with_envelope(
+    source_test_stream(),
+    envelope,
+    ["result", "page", "items"],
+)
 ```
+
+[struct-path](https://crates.io/crates/struct-path) lets the compiler check the path against the
+struct, so a renamed field breaks the build rather than the response:
+
+```rust
+use struct_path::path_segments;
+
+struct Listing {
+    result: ListingResult,
+}
+
+struct ListingResult {
+    items: Vec<MyItem>,
+}
+
+StreamBodyAs::json_array_with_envelope(
+    source_test_stream(),
+    envelope,
+    path_segments!(Listing::result.items),
+)
+```
+
+The [json-array-complex-structure.rs](examples/json-array-complex-structure.rs) example uses it
+with the structs of both directions.
+
+When the envelope has no value at the path, the array is appended to the deepest object on the path
+that the envelope has, inside new objects for the keys that are missing. A value on the way to the
+path that is not an object fails the response before any byte is written.
+
+Have a look at [json-array-complex-structure.rs](examples/json-array-complex-structure.rs) for detail example.
 
 ## Licence
 Apache Software License (ASL)

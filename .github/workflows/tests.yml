@@ -17,4 +17,20 @@ jobs:
           profile: minimal
           toolchain: stable
           components: rustfmt, clippy
-      - run: cargo fmt -- --check && cargo clippy --all-features -- -Dwarnings && cargo clippy --no-default-features -- -Dwarnings && cargo test --all-features
+      - run: cargo fmt -- --check
+      - run: |
+          for features in "--all-features" "--no-default-features" "--features bytes" "--features text" "--features json" "--features csv" "--features protobuf" "--features arrow" "--features tracing"; do
+            cargo clippy --all-targets $features -- -Dwarnings
+            cargo test $features
+          done
+  msrv:
+    runs-on: ubuntu-latest
+    env:
+      CARGO_RESOLVER_INCOMPATIBLE_RUST_VERSIONS: fallback
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions-rs/toolchain@v1
+        with:
+          profile: minimal
+          toolchain: "1.88"
+      - run: cargo +1.88 check --all-features --all-targets

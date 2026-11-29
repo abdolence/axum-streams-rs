@@ -1,21 +1,24 @@
-//! JSON array and JSON Lines responses.
-//!
-//! The formats themselves live in [`http_streams_core`] and are re-exported here unchanged, so
-//! that this crate and `reqwest-streams` produce byte-identical bodies from one implementation.
-//! What remains here is the [`StreamingFormat`] shim — that trait names [`axum::Error`], which
-//! core cannot — and the response headers, which are an HTTP concern rather than a framing one.
-
 use crate::stream_body_as::StreamBodyAsOptions;
-use crate::stream_encoding::encode_items;
+use crate::stream_body_from::open_body;
+use crate::stream_encoding::{content_type_headers, encode_items};
 use crate::stream_format::StreamingFormat;
 use crate::StreamBodyAs;
+use crate::{
+    StreamBodyFromConfig, StreamBodyFromError, StreamBodyFromOptions, StreamBodyFromRejection,
+};
+use axum::extract::{FromRequest, Request};
+use futures::future::BoxFuture;
 use futures::stream::BoxStream;
 use futures::Stream;
-use futures::StreamExt;
+use futures::{StreamExt, TryFutureExt, TryStreamExt};
 use http::HeaderMap;
+use http_streams_core::{decode_json_array_with_envelope, instrument, Counting, StreamFormat};
+use serde::de::DeserializeOwned;
 use serde::Serialize;
 
-pub use http_streams_core::{JsonArrayStreamFormat, JsonNewLineStreamFormat};
+pub use http_streams_core::{
+    EmptyJsonPathError, JsonArrayStreamFormat, JsonNewLineStreamFormat, JsonPath,
+};
 
 impl<T, E> StreamingFormat<T> for JsonArrayStreamFormat<E>
 where
@@ -31,19 +34,11 @@ where
     }
 
     fn http_response_headers(&self, options: &StreamBodyAsOptions) -> Option<HeaderMap> {
-        let mut header_map = HeaderMap::new();
-        header_map.insert(
-            http::header::CONTENT_TYPE,
-            options
-                .content_type
-                .clone()
-                .unwrap_or_else(|| http::header::HeaderValue::from_static("application/json")),
-        );
-        Some(header_map)
+        content_type_headers(self, options)
     }
 
     fn format_name(&self) -> Option<&str> {
-        Some("json_array")
+        Some(StreamFormat::format_name(self))
     }
 }
 
@@ -59,17 +54,12 @@ where
         encode_items(self, stream)
     }
 
-    fn http_response_headers(&self, _: &StreamBodyAsOptions) -> Option<HeaderMap> {
-        let mut header_map = HeaderMap::new();
-        header_map.insert(
-            http::header::CONTENT_TYPE,
-            http::header::HeaderValue::from_static("application/jsonstream"),
-        );
-        Some(header_map)
+    fn http_response_headers(&self, options: &StreamBodyAsOptions) -> Option<HeaderMap> {
+        content_type_headers(self, options)
     }
 
     fn format_name(&self) -> Option<&str> {
-        Some("json_nl")
+        Some(StreamFormat::format_name(self))
     }
 }
 
@@ -94,14 +84,18 @@ impl<'a> crate::StreamBodyAs<'a> {
         Self::new(JsonArrayStreamFormat::new(), stream)
     }
 
-    pub fn json_array_with_envelope<S, T, EN>(stream: S, envelope: EN, array_field: &str) -> Self
+    pub fn json_array_with_envelope<S, T, EN>(
+        stream: S,
+        envelope: EN,
+        path: impl Into<JsonPath>,
+    ) -> Self
     where
         T: Serialize + Send + Sync + 'static,
         S: Stream<Item = T> + 'a + Send,
         EN: Serialize + Send + Sync + 'static,
     {
         Self::new(
-            JsonArrayStreamFormat::with_envelope(envelope, array_field),
+            JsonArrayStreamFormat::with_envelope(envelope, path),
             stream.map(Ok::<T, axum::Error>),
         )
     }
@@ -109,7 +103,7 @@ impl<'a> crate::StreamBodyAs<'a> {
     pub fn json_array_with_envelope_errors<S, T, E, EN>(
         stream: S,
         envelope: EN,
-        array_field: &str,
+        path: impl Into<JsonPath>,
     ) -> Self
     where
         T: Serialize + Send + Sync + 'static,
@@ -117,10 +111,7 @@ impl<'a> crate::StreamBodyAs<'a> {
         E: Into<axum::Error>,
         EN: Serialize + Send + Sync + 'static,
     {
-        Self::new(
-            JsonArrayStreamFormat::with_envelope(envelope, array_field),
-            stream,
-        )
+        Self::new(JsonArrayStreamFormat::with_envelope(envelope, path), stream)
     }
 
     pub fn json_nl<S, T>(stream: S) -> Self
@@ -170,7 +161,7 @@ impl StreamBodyAsOptions {
         self,
         stream: S,
         envelope: EN,
-        array_field: &str,
+        path: impl Into<JsonPath>,
     ) -> StreamBodyAs<'a>
     where
         T: Serialize + Send + Sync + 'static,
@@ -178,7 +169,7 @@ impl StreamBodyAsOptions {
         EN: Serialize + Send + Sync + 'static,
     {
         StreamBodyAs::with_options(
-            JsonArrayStreamFormat::with_envelope(envelope, array_field),
+            JsonArrayStreamFormat::with_envelope(envelope, path),
             stream.map(Ok::<T, axum::Error>),
             self,
         )
@@ -188,7 +179,7 @@ impl StreamBodyAsOptions {
         self,
         stream: S,
         envelope: EN,
-        array_field: &str,
+        path: impl Into<JsonPath>,
     ) -> StreamBodyAs<'a>
     where
         T: Serialize + Send + Sync + 'static,
@@ -197,7 +188,7 @@ impl StreamBodyAsOptions {
         EN: Serialize + Send + Sync + 'static,
     {
         StreamBodyAs::with_options(
-            JsonArrayStreamFormat::with_envelope(envelope, array_field),
+            JsonArrayStreamFormat::with_envelope(envelope, path),
             stream,
             self,
         )
@@ -257,17 +248,165 @@ pub type JsonNlStreamFrom<T> = crate::StreamBodyFrom<JsonNewLineStreamFormat, T>
 
 /// A request body of a JSON array, decoded into a stream of `T`.
 ///
-/// Unlike JSON Lines, elements are not independently framed, so the first malformed element
-/// ends the stream.
+/// Elements are not independently framed, so a JSON syntax error ends the stream. An element
+/// that is valid JSON but does not deserialise as `T` is reported as an error item, and the
+/// stream carries on with the next element.
 ///
-/// An envelope is not unwrapped on the way in: the decoder expects a bare array.
+/// The decoder expects a bare array by default. For an array nested inside other fields, attach
+/// a [`JsonArrayStreamFormat::at_path`] format to the route; the fields around the array are
+/// checked and skipped. The extractor reads only an `at_path` format: a
+/// [`JsonArrayStreamFormat::with_envelope`] one in a `StreamBodyFromConfig` compiles, but is
+/// never looked up, so the body is then read as a bare array.
+///
+/// ```rust,no_run
+/// use axum::extract::DefaultBodyLimit;
+/// use axum::{routing::post, Extension, Router};
+/// use axum_streams::{JsonArrayStreamFormat, JsonArrayStreamFrom, StreamBodyFromConfig};
+/// use futures::StreamExt;
+/// use serde::Deserialize;
+///
+/// #[derive(Deserialize)]
+/// struct MyItem {
+///     field: String,
+/// }
+///
+/// async fn ingest(mut items: JsonArrayStreamFrom<MyItem>) -> String {
+///     let mut count = 0;
+///     while let Some(item) = items.next().await {
+///         if item.is_ok() {
+///             count += 1;
+///         }
+///     }
+///     format!("{count}")
+/// }
+///
+/// let app: Router = Router::new()
+///     .route("/ingest", post(ingest))
+///     .layer(Extension(StreamBodyFromConfig::new(
+///         JsonArrayStreamFormat::at_path(["result", "page", "items"]),
+///     )))
+///     .layer(DefaultBodyLimit::disable());
+/// ```
 pub type JsonArrayStreamFrom<T> = crate::StreamBodyFrom<JsonArrayStreamFormat<()>, T>;
+
+/// A request body that holds a JSON array at a path, decoded into the array's items and the
+/// envelope around them.
+///
+/// `items` streams the array's elements as they arrive, and fails as [`JsonArrayStreamFrom`]
+/// does. `envelope` is the rest of the body as an `E`, with the array's own key left out, so `E`
+/// has no field for it. The envelope is outside the progress accounting: a body whose envelope
+/// is not an `E` answers 400 from the handler, yet the tracing summary still logs the body as
+/// completed.
+///
+/// The envelope can follow the array in the body, so it is known only once the body has been
+/// read to its end. Read `items` to its end, then await `envelope`: awaited first, in the task
+/// that holds `items`, it never resolves. `envelope` fails with a [`StreamBodyFromError`], which
+/// answers 400:
+///
+/// - when `items` ended with an error, or was dropped before its end; the error `items` returned
+///   says why, so handle it there;
+/// - when the envelope is not an `E`, which leaves `items` as it was.
+///
+/// The route needs the path of the array, in the same `StreamBodyFromConfig<JsonArrayStreamFormat>`
+/// that [`JsonArrayStreamFrom`] reads. There is no default path, so a route without that config,
+/// or with a format that has no path, rejects every request with
+/// [`StreamBodyFromRejection::MissingJsonPath`]. The `Content-Type` is checked against that
+/// format, and the extractor takes the same [`StreamBodyFromOptions`]. The envelope is held in
+/// memory until the body ends, so it counts against `max_obj_len`.
+///
+/// ```rust,no_run
+/// use axum::extract::DefaultBodyLimit;
+/// use axum::{routing::post, Extension, Router};
+/// use axum_streams::{
+///     JsonArrayStreamFormat, JsonArrayWithEnvelopeFrom, StreamBodyFromConfig,
+///     StreamBodyFromError,
+/// };
+/// use futures::TryStreamExt;
+/// use serde::Deserialize;
+///
+/// #[derive(Deserialize)]
+/// struct MyItem {
+///     field: String,
+/// }
+///
+/// #[derive(Deserialize)]
+/// struct MyEnvelope {
+///     status: String,
+/// }
+///
+/// async fn ingest(
+///     JsonArrayWithEnvelopeFrom { mut items, envelope }: JsonArrayWithEnvelopeFrom<MyEnvelope, MyItem>,
+/// ) -> Result<String, StreamBodyFromError> {
+///     let mut count = 0;
+///     while let Some(_item) = items.try_next().await? {
+///         count += 1;
+///     }
+///     let envelope = envelope.await?;
+///     Ok(format!("{count} items, status {}", envelope.status))
+/// }
+///
+/// let app: Router = Router::new()
+///     .route("/ingest", post(ingest))
+///     .layer(Extension(StreamBodyFromConfig::new(
+///         JsonArrayStreamFormat::at_path("items"),
+///     )))
+///     .layer(DefaultBodyLimit::disable());
+/// ```
+pub struct JsonArrayWithEnvelopeFrom<E, T> {
+    /// The array's elements.
+    pub items: BoxStream<'static, Result<T, StreamBodyFromError>>,
+    /// The envelope around the array, ready once `items` has ended.
+    pub envelope: BoxFuture<'static, Result<E, StreamBodyFromError>>,
+}
+
+impl<E, T> std::fmt::Debug for JsonArrayWithEnvelopeFrom<E, T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("JsonArrayWithEnvelopeFrom")
+            .finish_non_exhaustive()
+    }
+}
+
+impl<S, E, T> FromRequest<S> for JsonArrayWithEnvelopeFrom<E, T>
+where
+    S: Send + Sync,
+    E: DeserializeOwned + Send + 'static,
+    T: DeserializeOwned + Send + 'static,
+{
+    type Rejection = StreamBodyFromRejection;
+
+    async fn from_request(req: Request, _state: &S) -> Result<Self, Self::Rejection> {
+        let options = StreamBodyFromOptions::of_request(&req);
+
+        let format = req
+            .extensions()
+            .get::<StreamBodyFromConfig<JsonArrayStreamFormat>>()
+            .map(|config| config.0.clone())
+            .ok_or(StreamBodyFromRejection::MissingJsonPath)?;
+        let path = format
+            .path()
+            .cloned()
+            .ok_or(StreamBodyFromRejection::MissingJsonPath)?;
+
+        let (bytes, progress) = open_body(req, &options, &format)?;
+
+        let (items, envelope) =
+            decode_json_array_with_envelope::<E, T, _>(bytes, path, &options.decode_options());
+
+        let items = instrument(Box::pin(items), progress, Counting::Items)
+            .map_err(StreamBodyFromError::from_stream_error);
+
+        Ok(Self {
+            items: Box::pin(items),
+            envelope: Box::pin(envelope.map_err(StreamBodyFromError::from_stream_error)),
+        })
+    }
+}
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::test_client::*;
-    use crate::StreamBodyAs;
+    use crate::{HttpHeaderValue, StreamBodyAs, StreamBodyAsOptions};
     use axum::{routing::*, Router};
     use futures::stream;
 
@@ -359,6 +498,28 @@ mod tests {
         let body = res.text().await.unwrap();
 
         assert_eq!(body, expected_json);
+    }
+
+    #[tokio::test]
+    async fn json_nl_response_honours_the_content_type_option() {
+        let app = Router::new().route(
+            "/",
+            get(|| async {
+                StreamBodyAsOptions::new()
+                    .content_type(HttpHeaderValue::from_static("application/x-ndjson"))
+                    .json_nl(stream::iter(vec![1, 2]))
+            }),
+        );
+
+        let client = TestClient::new(app).await;
+
+        let res = client.get("/").send().await.unwrap();
+        assert_eq!(
+            res.headers()
+                .get("content-type")
+                .and_then(|h| h.to_str().ok()),
+            Some("application/x-ndjson")
+        );
     }
 
     #[tokio::test]

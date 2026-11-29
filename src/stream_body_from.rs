@@ -8,13 +8,15 @@ use crate::StreamBodyAsProgressHandler;
 use axum::extract::{FromRequest, Request};
 use axum::response::{IntoResponse, Response};
 use axum::RequestExt;
+use bytes::Bytes;
 use futures::stream::BoxStream;
 use futures::{Stream, TryStreamExt};
 use http::StatusCode;
-use http_streams_core::format::{DecodeOptions, DefaultFormat, StreamFormatDecode};
+use http_streams_core::format::{DecodeOptions, DefaultFormat, StreamFormat, StreamFormatDecode};
+use http_streams_core::mime::{self, Mime};
 use http_streams_core::{
-    count_bytes, decode_stream, instrument, ContentType, Counting, Direction, Progress,
-    ProgressOptions, Side, StreamContext, StreamError, StreamErrorKind,
+    count_bytes, decode_stream, instrument, Counting, Direction, Progress, ProgressOptions, Side,
+    StreamContext, StreamError, StreamErrorKind,
 };
 use std::marker::PhantomData;
 use std::pin::Pin;
@@ -133,6 +135,11 @@ impl StreamBodyFromOptions {
         self
     }
 
+    /// The options attached to the route, or the defaults when there are none.
+    pub(crate) fn of_request(req: &Request) -> Self {
+        req.extensions().get::<Self>().cloned().unwrap_or_default()
+    }
+
     fn progress_options(&self) -> ProgressOptions {
         let mut opts = ProgressOptions::new();
         opts.on_progress = self.on_progress.clone();
@@ -141,7 +148,7 @@ impl StreamBodyFromOptions {
         opts
     }
 
-    fn decode_options(&self) -> DecodeOptions {
+    pub(crate) fn decode_options(&self) -> DecodeOptions {
         DecodeOptions::new()
             .max_obj_len(self.max_obj_len)
             .buf_capacity(self.buf_capacity)
@@ -156,8 +163,9 @@ impl StreamBodyFromOptions {
 /// for its own extractors: [`DefaultBodyLimit`](axum::extract::DefaultBodyLimit) is an
 /// extension read back the same way.
 ///
-/// Without one, the format is built by [`DefaultFormat::default_format`]. See
-/// [`CsvStreamFrom`](crate::CsvStreamFrom) for a worked example.
+/// Without one, [`StreamBodyFrom`] builds the format with [`DefaultFormat::default_format`], and
+/// [`JsonArrayWithEnvelopeFrom`](crate::JsonArrayWithEnvelopeFrom), which has no default path,
+/// rejects the request. See [`CsvStreamFrom`](crate::CsvStreamFrom) for a worked example.
 #[derive(Debug, Clone)]
 pub struct StreamBodyFromConfig<FMT>(pub FMT);
 
@@ -177,6 +185,19 @@ impl<FMT> StreamBodyFromConfig<FMT> {
 pub struct StreamBodyFromError(StreamError);
 
 impl StreamBodyFromError {
+    /// Wraps a core error, keeping a tripped body limit distinguishable from an ordinary
+    /// transport failure so that it reads as 413 rather than 400.
+    pub(crate) fn from_stream_error(err: StreamError) -> Self {
+        if is_limit_tripped(&err) {
+            return Self(StreamError::new(
+                StreamErrorKind::MaxBodyLenReachedError,
+                None,
+                Some("Body length limit exceeded".into()),
+            ));
+        }
+        Self(err)
+    }
+
     /// The underlying error.
     pub fn inner(&self) -> &StreamError {
         &self.0
@@ -215,7 +236,7 @@ impl IntoResponse for StreamBodyFromError {
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum StreamBodyFromRejection {
-    /// The `Content-Type` is not one this format reads.
+    /// The `Content-Type` is not one this format reads, or does not parse as a media type.
     UnsupportedMediaType {
         /// What the format emits, as a hint.
         expected: &'static str,
@@ -234,6 +255,9 @@ pub enum StreamBodyFromRejection {
         /// What was allowed.
         max_body_len: u64,
     },
+    /// The route has no `StreamBodyFromConfig<JsonArrayStreamFormat>` with a path, for an
+    /// extractor that needs one. The fault is the server's, not the client's.
+    MissingJsonPath,
 }
 
 impl StreamBodyFromRejection {
@@ -244,6 +268,7 @@ impl StreamBodyFromRejection {
                 StatusCode::UNSUPPORTED_MEDIA_TYPE
             }
             Self::PayloadTooLarge { .. } => StatusCode::PAYLOAD_TOO_LARGE,
+            Self::MissingJsonPath => StatusCode::INTERNAL_SERVER_ERROR,
         }
     }
 }
@@ -266,6 +291,7 @@ impl std::fmt::Display for StreamBodyFromRejection {
                 f,
                 "Body of {content_length} bytes exceeds the limit of {max_body_len}"
             ),
+            Self::MissingJsonPath => write!(f, "No JSON path is configured for this route"),
         }
     }
 }
@@ -281,8 +307,8 @@ impl IntoResponse for StreamBodyFromRejection {
 /// A request body decoded into a stream of items.
 ///
 /// Use one of the format aliases rather than naming this directly: `JsonNlStreamFrom`,
-/// `JsonArrayStreamFrom`, `CsvStreamFrom`, `ProtobufStreamFrom`, `ArrowIpcStreamFrom`. Each
-/// carries a worked example.
+/// `JsonArrayStreamFrom`, `CsvStreamFrom`, `ProtobufStreamFrom`, `ArrowIpcStreamFrom`,
+/// `BytesStreamFrom` and `TextStreamFrom`. Each carries a worked example.
 ///
 /// Note that a route taking one needs `.layer(DefaultBodyLimit::disable())`: a streaming upload
 /// is exactly what axum's default body limit exists to stop, so a route that wants one has to
@@ -360,22 +386,10 @@ fn is_limit_tripped(err: &StreamError) -> bool {
         return false;
     }
 
-    err.source()
+    std::error::Error::source(err)
         .and_then(|source| source.downcast_ref::<std::io::Error>())
         .and_then(|io_err| io_err.get_ref())
         .is_some_and(|inner| inner.is::<LimitTripped>())
-}
-
-fn to_from_error(err: StreamError) -> StreamBodyFromError {
-    // A tripped body limit is a 413, not the 400 an I/O error would otherwise produce.
-    if is_limit_tripped(&err) {
-        return StreamBodyFromError(StreamError::new(
-            StreamErrorKind::MaxBodyLenReachedError,
-            None,
-            Some("Body length limit exceeded".into()),
-        ));
-    }
-    StreamBodyFromError(err)
 }
 
 fn declared_content_length(headers: &http::HeaderMap) -> Option<u64> {
@@ -399,11 +413,7 @@ where
     type Rejection = StreamBodyFromRejection;
 
     async fn from_request(req: Request, _state: &S) -> Result<Self, Self::Rejection> {
-        let options = req
-            .extensions()
-            .get::<StreamBodyFromOptions>()
-            .cloned()
-            .unwrap_or_default();
+        let options = StreamBodyFromOptions::of_request(&req);
 
         let format = req
             .extensions()
@@ -411,54 +421,7 @@ where
             .map(|config| config.0.clone())
             .unwrap_or_else(FMT::default_format);
 
-        if options.validate_content_type {
-            let raw = req
-                .headers()
-                .get(http::header::CONTENT_TYPE)
-                .and_then(|value| value.to_str().ok());
-
-            match raw {
-                None => {
-                    return Err(StreamBodyFromRejection::MissingContentType {
-                        expected: format.default_content_type(),
-                    })
-                }
-                Some(raw) if !format.accepts_content_type(&ContentType::parse(raw)) => {
-                    return Err(StreamBodyFromRejection::UnsupportedMediaType {
-                        expected: format.default_content_type(),
-                        found: raw.to_string(),
-                    })
-                }
-                Some(_) => {}
-            }
-        }
-
-        if let Some(max) = options.max_body_len {
-            if let Some(declared) = declared_content_length(req.headers()) {
-                if declared > max {
-                    return Err(StreamBodyFromRejection::PayloadTooLarge {
-                        content_length: declared,
-                        max_body_len: max,
-                    });
-                }
-            }
-        }
-
-        let context = StreamContext::new(
-            format.format_name().to_string(),
-            Direction::Request,
-            Side::Server,
-        )
-        .content_length(declared_content_length(req.headers()))
-        .max_obj_len(options.max_obj_len)
-        .buf_capacity(options.buf_capacity);
-
-        let progress = Progress::new(&context, &options.progress_options());
-
-        // Opting in to the app's body limit rather than quietly escaping it. An extractor that
-        // reads a body without honouring `DefaultBodyLimit` is how advisories start.
-        let body = req.into_limited_body();
-        let bytes = count_bytes(body.into_data_stream().map_err(body_error), &progress);
+        let (bytes, progress) = open_body(req, &options, &format)?;
 
         let decode_options = options.decode_options();
         let items = decode_stream(
@@ -467,7 +430,7 @@ where
             format.parser(),
             &decode_options,
         )
-        .map_err(to_from_error);
+        .map_err(StreamBodyFromError::from_stream_error);
 
         let stream = Box::pin(instrument(Box::pin(items), progress, Counting::Items));
 
@@ -476,4 +439,76 @@ where
             _fmt: PhantomData,
         })
     }
+}
+
+/// Checks a request against `format` and the route's options, then opens its body as a byte
+/// stream that honours the app's body limit and feeds the returned progress.
+///
+/// Everything an extractor does before choosing how to decode, so that each of them rejects the
+/// same requests for the same reasons.
+pub fn open_body(
+    req: Request,
+    options: &StreamBodyFromOptions,
+    format: &impl StreamFormat,
+) -> Result<
+    (
+        impl Stream<Item = Result<Bytes, std::io::Error>> + Send,
+        Progress,
+    ),
+    StreamBodyFromRejection,
+> {
+    if options.validate_content_type {
+        match req.headers().get(http::header::CONTENT_TYPE) {
+            // RFC 9110 section 8.3: a body with no `Content-Type` may be treated as
+            // `application/octet-stream`, so only a format that takes that type takes it.
+            None if format.accepts_content_type(&mime::APPLICATION_OCTET_STREAM) => {}
+            None => {
+                return Err(StreamBodyFromRejection::MissingContentType {
+                    expected: format.default_content_type(),
+                })
+            }
+            Some(value) => {
+                let accepted = value
+                    .to_str()
+                    .ok()
+                    .and_then(|raw| raw.parse::<Mime>().ok())
+                    .is_some_and(|content_type| format.accepts_content_type(&content_type));
+                if !accepted {
+                    return Err(StreamBodyFromRejection::UnsupportedMediaType {
+                        expected: format.default_content_type(),
+                        found: String::from_utf8_lossy(value.as_bytes()).into_owned(),
+                    });
+                }
+            }
+        }
+    }
+
+    if let Some(max) = options.max_body_len {
+        if let Some(declared) = declared_content_length(req.headers()) {
+            if declared > max {
+                return Err(StreamBodyFromRejection::PayloadTooLarge {
+                    content_length: declared,
+                    max_body_len: max,
+                });
+            }
+        }
+    }
+
+    let context = StreamContext::new(
+        format.format_name().to_string(),
+        Direction::Request,
+        Side::Server,
+    )
+    .content_length(declared_content_length(req.headers()))
+    .max_obj_len(options.max_obj_len)
+    .buf_capacity(options.buf_capacity);
+
+    let progress = Progress::new(&context, &options.progress_options());
+
+    // Opting in to the app's body limit rather than quietly escaping it. An extractor that
+    // reads a body without honouring `DefaultBodyLimit` is how advisories start.
+    let body = req.into_limited_body();
+    let bytes = count_bytes(body.into_data_stream().map_err(body_error), &progress);
+
+    Ok((bytes, progress))
 }

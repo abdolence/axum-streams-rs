@@ -5,13 +5,13 @@ use tokio::net::TcpListener;
 
 // This class was originally a copy from Axum project (https://github.com/tokio-rs/axum), since
 // this not available for external crates to use in tests
-pub(crate) struct TestClient {
+pub struct TestClient {
     client: reqwest::Client,
     addr: SocketAddr,
 }
 
 impl TestClient {
-    pub(crate) async fn new(router: Router) -> Self {
+    pub async fn new(router: Router) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0")
             .await
             .expect("Could not bind ephemeral socket");
@@ -31,7 +31,7 @@ impl TestClient {
         TestClient { client, addr }
     }
 
-    pub(crate) fn get(&self, url: &str) -> RequestBuilder {
+    pub fn get(&self, url: &str) -> RequestBuilder {
         self.client.get(format!("http://{}{}", self.addr, url))
     }
 }
