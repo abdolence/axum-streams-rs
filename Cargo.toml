@@ -22,7 +22,7 @@ path = "src/lib.rs"
 
 [dependencies]
 axum = { version = "0.8", default-features = false }
-http-streams-core = { git = "https://github.com/abdolence/http-streams-core-rs", rev = "996df8f" }
+http-streams-core = { version = "0.4" }
 bytes = "1"
 http = "1"
 http-body = "1"

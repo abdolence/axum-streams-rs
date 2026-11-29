@@ -22,7 +22,7 @@ and want to avoid huge memory allocation.
 Cargo.toml:
 ```toml
 [dependencies]
-axum-streams = { version = "0.29", features=["json", "csv", "protobuf", "bytes", "text", "arrow"] }
+axum-streams = { version = "0.31", features=["json", "csv", "protobuf", "bytes", "text", "arrow"] }
 ```
 
 ## Compatibility matrix
@@ -303,7 +303,7 @@ source stream and serialization errors produced by the format itself:
 Alternatively, enable the `tracing` feature to have the library log them for you:
 
 ```toml
-axum-streams = { version = "0.29", features = ["json", "tracing"] }
+axum-streams = { version = "0.31", features = ["json", "tracing"] }
 ```
 
 Errors are then logged at the `ERROR` level on the `http_streams_core` target, so they can be
@@ -323,7 +323,7 @@ handler can tell you how much of it actually went out. Enable the `tracing` feat
 library report that for you:
 
 ```toml
-axum-streams = { version = "0.29", features = ["json", "tracing"] }
+axum-streams = { version = "0.31", features = ["json", "tracing"] }
 ```
 
 At `INFO` every response reports its totals once, when it ends:
