@@ -12,9 +12,10 @@ use futures::stream::BoxStream;
 use futures::{Stream, TryStreamExt};
 use http::StatusCode;
 use http_streams_core::format::{DecodeOptions, DefaultFormat, StreamFormatDecode};
+use http_streams_core::mime::{self, Mime};
 use http_streams_core::{
-    count_bytes, decode_stream, instrument, ContentType, Counting, Direction, Progress,
-    ProgressOptions, Side, StreamContext, StreamError, StreamErrorKind,
+    count_bytes, decode_stream, instrument, Counting, Direction, Progress, ProgressOptions, Side,
+    StreamContext, StreamError, StreamErrorKind,
 };
 use std::marker::PhantomData;
 use std::pin::Pin;
@@ -215,7 +216,7 @@ impl IntoResponse for StreamBodyFromError {
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum StreamBodyFromRejection {
-    /// The `Content-Type` is not one this format reads.
+    /// The `Content-Type` is not one this format reads, or does not parse as a media type.
     UnsupportedMediaType {
         /// What the format emits, as a hint.
         expected: &'static str,
@@ -412,28 +413,28 @@ where
             .unwrap_or_else(FMT::default_format);
 
         if options.validate_content_type {
-            let raw = req
-                .headers()
-                .get(http::header::CONTENT_TYPE)
-                .and_then(|value| value.to_str().ok());
-
-            match raw {
+            match req.headers().get(http::header::CONTENT_TYPE) {
                 // RFC 9110 section 8.3: a body with no `Content-Type` may be treated as
                 // `application/octet-stream`, so only a format that takes that type takes it.
-                None if format
-                    .accepts_content_type(&ContentType::parse("application/octet-stream")) => {}
+                None if format.accepts_content_type(&mime::APPLICATION_OCTET_STREAM) => {}
                 None => {
                     return Err(StreamBodyFromRejection::MissingContentType {
                         expected: format.default_content_type(),
                     })
                 }
-                Some(raw) if !format.accepts_content_type(&ContentType::parse(raw)) => {
-                    return Err(StreamBodyFromRejection::UnsupportedMediaType {
-                        expected: format.default_content_type(),
-                        found: raw.to_string(),
-                    })
+                Some(value) => {
+                    let accepted = value
+                        .to_str()
+                        .ok()
+                        .and_then(|raw| raw.parse::<Mime>().ok())
+                        .is_some_and(|content_type| format.accepts_content_type(&content_type));
+                    if !accepted {
+                        return Err(StreamBodyFromRejection::UnsupportedMediaType {
+                            expected: format.default_content_type(),
+                            found: String::from_utf8_lossy(value.as_bytes()).into_owned(),
+                        });
+                    }
                 }
-                Some(_) => {}
             }
         }
 

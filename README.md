@@ -142,9 +142,10 @@ let app = Router::new()
 There is one alias per format: `JsonNlStreamFrom`, `JsonArrayStreamFrom`, `CsvStreamFrom`,
 `ProtobufStreamFrom`, `ArrowIpcStreamFrom`, `BytesStreamFrom` and `TextStreamFrom`.
 
-`BytesStreamFrom` yields `Bytes` and accepts any `Content-Type`, or none. `TextStreamFrom` yields
-`String` and accepts `text/plain` in UTF-8. To split on a delimiter, attach a configured format to
-the route as described under [Configuring the format](#configuring-the-format):
+`BytesStreamFrom` yields `Bytes` and accepts any media type as `Content-Type`, or none.
+`TextStreamFrom` yields `String` and accepts `text/plain` in UTF-8. To split on a delimiter,
+attach a configured format to the route as described under
+[Configuring the format](#configuring-the-format):
 
 ```rust
 Router::new()
@@ -157,9 +158,9 @@ Router::new()
 ### Errors arrive in two places
 
 A rejection has to be decided before any of the body is read, or the handler never gets to
-stream it. So only what is knowable from the headers can be a rejection: an unrecognised or
-missing `Content-Type` gives 415, and a declared `Content-Length` over the configured maximum
-gives 413.
+stream it. So only what is knowable from the headers can be a rejection: an unrecognised,
+malformed or missing `Content-Type` gives 415, and a declared `Content-Length` over the configured
+maximum gives 413.
 
 Everything else reaches the handler as an error item, because by then the handler already owns
 the stream. `StreamBodyFromError` implements `IntoResponse`, so `item?` produces the right

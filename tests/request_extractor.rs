@@ -521,6 +521,22 @@ mod bytes_tests {
 
         assert_eq!(collect(extracted).await, vec![Bytes::from_static(b"abc")]);
     }
+
+    #[tokio::test]
+    async fn bytes_upload_with_an_unparseable_content_type_is_rejected() {
+        let result = <BytesStreamFrom as FromRequest<()>>::from_request(
+            request("not a media type", vec![b"abc".to_vec()]),
+            &(),
+        )
+        .await;
+
+        let rejection = result.expect_err("must be rejected");
+        assert!(matches!(
+            rejection,
+            StreamBodyFromRejection::UnsupportedMediaType { .. }
+        ));
+        assert_eq!(rejection.status(), 415);
+    }
 }
 
 #[cfg(feature = "text")]

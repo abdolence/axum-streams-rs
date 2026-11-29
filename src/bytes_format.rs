@@ -76,8 +76,9 @@ impl StreamBodyAsOptions {
 
 /// A request body of raw bytes, decoded into a stream of [`Bytes`].
 ///
-/// Any `Content-Type` is accepted, and so is none. How the body is split into items is set by
-/// [`BytesStreamFormat`]; to split on a delimiter, attach the format to the route:
+/// Any `Content-Type` that parses as a media type is accepted, and so is none. How the body is
+/// split into items is set by [`BytesStreamFormat`]; to split on a delimiter, attach the format
+/// to the route:
 ///
 /// ```rust,no_run
 /// use axum::extract::DefaultBodyLimit;
