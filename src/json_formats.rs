@@ -1,12 +1,19 @@
 use crate::stream_body_as::StreamBodyAsOptions;
+use crate::stream_body_from::open_body;
 use crate::stream_encoding::{content_type_headers, encode_items};
 use crate::stream_format::StreamingFormat;
 use crate::StreamBodyAs;
+use crate::{
+    StreamBodyFromConfig, StreamBodyFromError, StreamBodyFromOptions, StreamBodyFromRejection,
+};
+use axum::extract::{FromRequest, Request};
+use futures::future::BoxFuture;
 use futures::stream::BoxStream;
 use futures::Stream;
-use futures::StreamExt;
+use futures::{StreamExt, TryFutureExt, TryStreamExt};
 use http::HeaderMap;
-use http_streams_core::StreamFormat;
+use http_streams_core::{decode_json_array_with_envelope, instrument, Counting, StreamFormat};
+use serde::de::DeserializeOwned;
 use serde::Serialize;
 
 pub use http_streams_core::{
@@ -281,6 +288,109 @@ pub type JsonNlStreamFrom<T> = crate::StreamBodyFrom<JsonNewLineStreamFormat, T>
 ///     .layer(DefaultBodyLimit::disable());
 /// ```
 pub type JsonArrayStreamFrom<T> = crate::StreamBodyFrom<JsonArrayStreamFormat<()>, T>;
+
+/// A request body that holds a JSON array at a path, decoded into the array's items and the
+/// envelope around them.
+///
+/// `items` streams the array's elements as they arrive, with the same errors as
+/// [`JsonArrayStreamFrom`] reads them with. `envelope` is the rest of the body as an `E`, with
+/// the array's own key left out, so `E` has no field for it.
+///
+/// The envelope can follow the array in the body, so it is known only once the body has been
+/// read to its end. Read `items` to its end, then await `envelope`: awaited first, in the task
+/// that holds `items`, it never resolves. `envelope` fails with a [`StreamBodyFromError`], which
+/// answers 400:
+///
+/// - when `items` ended with an error, or was dropped before its end; the error `items` returned
+///   says why, so handle it there;
+/// - when the envelope is not an `E`, which leaves `items` as it was.
+///
+/// The route needs the path of the array, as a `StreamBodyFromConfig<JsonPath>`. There is no
+/// default one, so a route without it rejects every request with
+/// [`StreamBodyFromRejection::MissingJsonPath`]. The `Content-Type` is checked as
+/// [`JsonArrayStreamFrom`] checks it, and the extractor takes the same
+/// [`StreamBodyFromOptions`]. The kept envelope counts against `max_obj_len`.
+///
+/// ```rust,no_run
+/// use axum::extract::DefaultBodyLimit;
+/// use axum::{routing::post, Extension, Router};
+/// use axum_streams::{
+///     JsonArrayWithEnvelopeFrom, JsonPath, StreamBodyFromConfig, StreamBodyFromError,
+/// };
+/// use futures::TryStreamExt;
+/// use serde::Deserialize;
+///
+/// #[derive(Deserialize)]
+/// struct MyItem {
+///     field: String,
+/// }
+///
+/// #[derive(Deserialize)]
+/// struct MyEnvelope {
+///     status: String,
+/// }
+///
+/// async fn ingest(
+///     JsonArrayWithEnvelopeFrom { mut items, envelope }: JsonArrayWithEnvelopeFrom<MyEnvelope, MyItem>,
+/// ) -> Result<String, StreamBodyFromError> {
+///     let mut count = 0;
+///     while let Some(_item) = items.try_next().await? {
+///         count += 1;
+///     }
+///     let envelope = envelope.await?;
+///     Ok(format!("{count} items, status {}", envelope.status))
+/// }
+///
+/// let app: Router = Router::new()
+///     .route("/ingest", post(ingest))
+///     .layer(Extension(StreamBodyFromConfig::new(JsonPath::from("items"))))
+///     .layer(DefaultBodyLimit::disable());
+/// ```
+pub struct JsonArrayWithEnvelopeFrom<E, T> {
+    /// The array's elements.
+    pub items: BoxStream<'static, Result<T, StreamBodyFromError>>,
+    /// The envelope around the array, ready once `items` has ended.
+    pub envelope: BoxFuture<'static, Result<E, StreamBodyFromError>>,
+}
+
+impl<E, T> std::fmt::Debug for JsonArrayWithEnvelopeFrom<E, T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("JsonArrayWithEnvelopeFrom")
+            .finish_non_exhaustive()
+    }
+}
+
+impl<S, E, T> FromRequest<S> for JsonArrayWithEnvelopeFrom<E, T>
+where
+    S: Send + Sync,
+    E: DeserializeOwned + Send + 'static,
+    T: DeserializeOwned + Send + 'static,
+{
+    type Rejection = StreamBodyFromRejection;
+
+    async fn from_request(req: Request, _state: &S) -> Result<Self, Self::Rejection> {
+        let options = StreamBodyFromOptions::of_request(&req);
+
+        let path = req
+            .extensions()
+            .get::<StreamBodyFromConfig<JsonPath>>()
+            .map(|config| config.0.clone())
+            .ok_or(StreamBodyFromRejection::MissingJsonPath)?;
+
+        let (bytes, progress) = open_body(req, &options, &JsonArrayStreamFormat::new())?;
+
+        let (items, envelope) =
+            decode_json_array_with_envelope::<E, T, _>(bytes, path, &options.decode_options());
+
+        let items = instrument(Box::pin(items), progress, Counting::Items)
+            .map_err(StreamBodyFromError::from_stream_error);
+
+        Ok(Self {
+            items: Box::pin(items),
+            envelope: Box::pin(envelope.map_err(StreamBodyFromError::from_stream_error)),
+        })
+    }
+}
 
 #[cfg(test)]
 mod tests {

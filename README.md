@@ -185,19 +185,65 @@ Router::new()
     )))
 ```
 
-A JSON array nested inside other fields is read the same way, with the path of its keys:
+A JSON array nested inside other fields is read the same way, with the path of its keys. The
+`path_segments!` macro of [struct-path](https://crates.io/crates/struct-path) checks the path
+against the struct at compile time:
 
 ```rust
 Router::new()
     .route("/ingest", post(ingest))
     .layer(Extension(StreamBodyFromConfig::new(
-        JsonArrayStreamFormat::at_path(["result", "page", "items"]),
+        JsonArrayStreamFormat::at_path(path_segments!(MyEnvelopeStructure::result.page.items)),
     )))
 ```
 
 Without one, the format is built with its defaults. `StreamBodyFromOptions` carries the rest:
 `max_obj_len` (one MiB by default, deliberately not unlimited for a body you did not produce),
 `buf_capacity`, `max_body_len` and `validate_content_type`.
+
+### Reading the envelope around a JSON array
+
+`JsonArrayWithEnvelopeFrom` reads a body whose array sits inside other fields, and returns both
+the array's items and the envelope around them. `items` is a stream of the array's elements, and
+`envelope` is a future of the rest of the body as your own type, which has no field for the array:
+
+```rust
+#[derive(Deserialize)]
+struct UploadedEnvelope {
+    other_field: String,
+    result: UploadedResult,
+}
+
+async fn ingest(
+    JsonArrayWithEnvelopeFrom { mut items, envelope }: JsonArrayWithEnvelopeFrom<UploadedEnvelope, MyItem>,
+) -> Result<String, StreamBodyFromError> {
+    let mut count = 0;
+    while let Some(_item) = items.try_next().await? {
+        count += 1;
+    }
+    let envelope = envelope.await?;
+    Ok(format!("{count} items, {}", envelope.other_field))
+}
+
+Router::new()
+    .route("/ingest", post(ingest))
+    .layer(Extension(StreamBodyFromConfig::new(JsonPath::from(
+        path_segments!(MyEnvelopeStructure::result.page.items),
+    ))))
+    .layer(DefaultBodyLimit::disable())
+```
+
+The envelope can follow the array in the body, so it is complete only when the items have ended.
+Read `items` to its end first, then await `envelope`. Awaited first, in the task that holds
+`items`, it never resolves.
+
+`envelope` fails when `items` ended with an error or was dropped before its end, and when the
+envelope is not an `UploadedEnvelope`. The second case leaves `items` as it was. A route needs
+the path as a `StreamBodyFromConfig<JsonPath>`, and a route without one rejects every request
+with 500. The kept envelope counts against `max_obj_len`.
+
+The [json-array-complex-structure.rs](examples/json-array-complex-structure.rs) example has the
+complete structs for both directions, and a `curl` line that posts a nested body to it.
 
 ## Need client support?
 There is the same functionality for:
@@ -383,13 +429,16 @@ And use `json_array_with_envelope` instead of `json_array`. The array is written
 envelope's value at that field, so the field can hold an empty `Vec` and no serde attribute is needed.
 
 The array can sit at any depth. Pass the keys from the outermost to the array; a single field name
-is a path of one key:
+is a path of one key. With [struct-path](https://crates.io/crates/struct-path), the compiler checks
+the path against the struct, so a renamed field breaks the build rather than the response. Here
+`MyEnvelopeStructure` is the struct of the linked example, which nests the array under
+`result.page.items`:
 
 ```rust
 StreamBodyAs::json_array_with_envelope(
     source_test_stream(),
     envelope,
-    ["result", "page", "items"],
+    path_segments!(MyEnvelopeStructure::result.page.items),
 )
 ```
 

@@ -114,6 +114,9 @@
 //! The path parameter of `json_array_with_envelope*` no longer accepts a `&String`: pass a
 //! `&str` or a `String`.
 //!
+//! The request side is [`JsonArrayWithEnvelopeFrom`]: it streams the items of the array at a
+//! path and resolves the envelope around them as your own type once the items have ended.
+//!
 //! # Observing stream errors
 //!
 //! An error occurring mid-stream cannot become an HTTP status code, since the status and
@@ -182,7 +185,10 @@ pub use progress::{StreamBodyAsProgressHandler, StreamBodyOutcome, StreamProgres
 #[cfg(feature = "json")]
 mod json_formats;
 #[cfg(feature = "json")]
-pub use json_formats::{EmptyJsonPathError, JsonArrayStreamFormat, JsonArrayStreamFrom, JsonPath};
+pub use json_formats::{
+    EmptyJsonPathError, JsonArrayStreamFormat, JsonArrayStreamFrom, JsonArrayWithEnvelopeFrom,
+    JsonPath,
+};
 #[cfg(feature = "json")]
 pub use json_formats::{JsonNewLineStreamFormat, JsonNlStreamFrom};
 
