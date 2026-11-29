@@ -292,9 +292,11 @@ pub type JsonArrayStreamFrom<T> = crate::StreamBodyFrom<JsonArrayStreamFormat<()
 /// A request body that holds a JSON array at a path, decoded into the array's items and the
 /// envelope around them.
 ///
-/// `items` streams the array's elements as they arrive, with the same errors as
-/// [`JsonArrayStreamFrom`] reads them with. `envelope` is the rest of the body as an `E`, with
-/// the array's own key left out, so `E` has no field for it.
+/// `items` streams the array's elements as they arrive, and fails as [`JsonArrayStreamFrom`]
+/// does. `envelope` is the rest of the body as an `E`, with the array's own key left out, so `E`
+/// has no field for it. The envelope is outside the progress accounting: a body whose envelope
+/// is not an `E` answers 400 from the handler, yet the tracing summary still logs the body as
+/// completed.
 ///
 /// The envelope can follow the array in the body, so it is known only once the body has been
 /// read to its end. Read `items` to its end, then await `envelope`: awaited first, in the task
@@ -305,17 +307,19 @@ pub type JsonArrayStreamFrom<T> = crate::StreamBodyFrom<JsonArrayStreamFormat<()
 ///   says why, so handle it there;
 /// - when the envelope is not an `E`, which leaves `items` as it was.
 ///
-/// The route needs the path of the array, as a `StreamBodyFromConfig<JsonPath>`. There is no
-/// default one, so a route without it rejects every request with
-/// [`StreamBodyFromRejection::MissingJsonPath`]. The `Content-Type` is checked as
-/// [`JsonArrayStreamFrom`] checks it, and the extractor takes the same
-/// [`StreamBodyFromOptions`]. The kept envelope counts against `max_obj_len`.
+/// The route needs the path of the array, in the same `StreamBodyFromConfig<JsonArrayStreamFormat>`
+/// that [`JsonArrayStreamFrom`] reads. There is no default path, so a route without that config,
+/// or with a format that has no path, rejects every request with
+/// [`StreamBodyFromRejection::MissingJsonPath`]. The `Content-Type` is checked against that
+/// format, and the extractor takes the same [`StreamBodyFromOptions`]. The envelope is held in
+/// memory until the body ends, so it counts against `max_obj_len`.
 ///
 /// ```rust,no_run
 /// use axum::extract::DefaultBodyLimit;
 /// use axum::{routing::post, Extension, Router};
 /// use axum_streams::{
-///     JsonArrayWithEnvelopeFrom, JsonPath, StreamBodyFromConfig, StreamBodyFromError,
+///     JsonArrayStreamFormat, JsonArrayWithEnvelopeFrom, StreamBodyFromConfig,
+///     StreamBodyFromError,
 /// };
 /// use futures::TryStreamExt;
 /// use serde::Deserialize;
@@ -343,7 +347,9 @@ pub type JsonArrayStreamFrom<T> = crate::StreamBodyFrom<JsonArrayStreamFormat<()
 ///
 /// let app: Router = Router::new()
 ///     .route("/ingest", post(ingest))
-///     .layer(Extension(StreamBodyFromConfig::new(JsonPath::from("items"))))
+///     .layer(Extension(StreamBodyFromConfig::new(
+///         JsonArrayStreamFormat::at_path("items"),
+///     )))
 ///     .layer(DefaultBodyLimit::disable());
 /// ```
 pub struct JsonArrayWithEnvelopeFrom<E, T> {
@@ -371,13 +377,17 @@ where
     async fn from_request(req: Request, _state: &S) -> Result<Self, Self::Rejection> {
         let options = StreamBodyFromOptions::of_request(&req);
 
-        let path = req
+        let format = req
             .extensions()
-            .get::<StreamBodyFromConfig<JsonPath>>()
+            .get::<StreamBodyFromConfig<JsonArrayStreamFormat>>()
             .map(|config| config.0.clone())
             .ok_or(StreamBodyFromRejection::MissingJsonPath)?;
+        let path = format
+            .path()
+            .cloned()
+            .ok_or(StreamBodyFromRejection::MissingJsonPath)?;
 
-        let (bytes, progress) = open_body(req, &options, &JsonArrayStreamFormat::new())?;
+        let (bytes, progress) = open_body(req, &options, &format)?;
 
         let (items, envelope) =
             decode_json_array_with_envelope::<E, T, _>(bytes, path, &options.decode_options());

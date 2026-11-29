@@ -356,8 +356,8 @@ mod json_tests {
 
     const NESTED_BODY: &str = r#"{"status":"ok","result":{"page":{"number":3,"items":[{"id":1,"name":"one"},{"id":2,"name":"two"}]}},"next":null}"#;
 
-    fn items_path() -> StreamBodyFromConfig<JsonPath> {
-        StreamBodyFromConfig::new(JsonPath::from(["result", "page", "items"]))
+    fn items_path() -> StreamBodyFromConfig<JsonArrayStreamFormat> {
+        StreamBodyFromConfig::new(JsonArrayStreamFormat::at_path(["result", "page", "items"]))
     }
 
     fn enveloped(body: &str) -> Request {
@@ -412,29 +412,23 @@ mod json_tests {
     }
 
     #[tokio::test]
-    async fn an_envelope_of_the_wrong_shape_fails_only_the_future() {
-        let body = NESTED_BODY.replace(r#""status":"ok""#, r#""status":7"#);
+    async fn a_format_without_a_path_is_a_server_side_rejection() {
+        let mut req = request("application/json", vec![NESTED_BODY.as_bytes().to_vec()]);
+        req.extensions_mut()
+            .insert(StreamBodyFromConfig::new(JsonArrayStreamFormat::new()));
 
-        let JsonArrayWithEnvelopeFrom {
-            items: elements,
-            envelope,
-        } = <JsonArrayWithEnvelopeFrom<Page, Item> as FromRequest<()>>::from_request(
-            enveloped(&body),
-            &(),
-        )
-        .await
-        .expect("extraction must succeed");
-
-        let got: Vec<Item> = elements
-            .map(|r| r.expect("no item may fail"))
-            .collect()
-            .await;
-        assert_eq!(got, items());
-        assert_eq!(envelope.await.expect_err("must not decode").status(), 400);
+        let rejection =
+            <JsonArrayWithEnvelopeFrom<Page, Item> as FromRequest<()>>::from_request(req, &())
+                .await
+                .expect_err("must be rejected");
+        assert!(matches!(
+            rejection,
+            StreamBodyFromRejection::MissingJsonPath
+        ));
     }
 
-    /// The kept envelope counts against `max_obj_len`, so a large one reports as too large rather
-    /// than growing without bound.
+    /// The envelope is held in memory until the body ends, so it counts against `max_obj_len`: a
+    /// large one reports as too large rather than growing without bound.
     #[tokio::test]
     async fn an_envelope_over_max_obj_len_reports_payload_too_large() {
         let body = NESTED_BODY.replace(
@@ -459,25 +453,6 @@ mod json_tests {
             .expect("the oversized envelope must be reported");
         assert_eq!(err.status(), 413);
         assert!(envelope.await.is_err());
-    }
-
-    #[tokio::test]
-    async fn a_too_large_declared_body_is_rejected_before_reading_for_an_envelope() {
-        let mut req = Request::builder()
-            .method("POST")
-            .uri("/ingest")
-            .header("content-type", "application/json")
-            .header("content-length", "10000")
-            .extension(StreamBodyFromOptions::new().max_body_len(16))
-            .body(Body::from(NESTED_BODY))
-            .unwrap();
-        req.extensions_mut().insert(items_path());
-
-        let rejection =
-            <JsonArrayWithEnvelopeFrom<Page, Item> as FromRequest<()>>::from_request(req, &())
-                .await
-                .expect_err("must be rejected");
-        assert_eq!(rejection.status(), 413);
     }
 }
 

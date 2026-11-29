@@ -52,9 +52,7 @@ struct UploadedPage {
 
 /// Checked against `MyEnvelopeStructure` at compile time, so renaming a field there breaks this
 /// line instead of the route at runtime.
-fn items_path() -> [&'static str; 3] {
-    path_segments!(MyEnvelopeStructure::result.page.items)
-}
+const ITEMS_PATH: [&str; 3] = path_segments!(MyEnvelopeStructure::result.page.items);
 
 fn source_test_stream() -> impl Stream<Item = MyItem> {
     // Simulating a stream with a plain vector and throttling to show how it works
@@ -80,7 +78,7 @@ async fn test_json_array_stream() -> impl IntoResponse {
         },
     };
     // The array replaces `result.page.items` in the envelope
-    StreamBodyAs::json_array_with_envelope(source_test_stream(), envelope, items_path())
+    StreamBodyAs::json_array_with_envelope(source_test_stream(), envelope, ITEMS_PATH)
 }
 
 async fn test_json_array_upload(
@@ -111,9 +109,9 @@ async fn main() {
     // otherwise cap a streamed upload at 2 MiB.
     let upload = Router::new()
         .route("/json-array-upload", post(test_json_array_upload))
-        .layer(Extension(StreamBodyFromConfig::new(JsonPath::from(
-            items_path(),
-        ))))
+        .layer(Extension(StreamBodyFromConfig::new(
+            JsonArrayStreamFormat::at_path(ITEMS_PATH),
+        )))
         .layer(DefaultBodyLimit::disable());
 
     let app = Router::new()

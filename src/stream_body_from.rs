@@ -163,8 +163,9 @@ impl StreamBodyFromOptions {
 /// for its own extractors: [`DefaultBodyLimit`](axum::extract::DefaultBodyLimit) is an
 /// extension read back the same way.
 ///
-/// Without one, the format is built by [`DefaultFormat::default_format`]. See
-/// [`CsvStreamFrom`](crate::CsvStreamFrom) for a worked example.
+/// Without one, [`StreamBodyFrom`] builds the format with [`DefaultFormat::default_format`], and
+/// [`JsonArrayWithEnvelopeFrom`](crate::JsonArrayWithEnvelopeFrom), which has no default path,
+/// rejects the request. See [`CsvStreamFrom`](crate::CsvStreamFrom) for a worked example.
 #[derive(Debug, Clone)]
 pub struct StreamBodyFromConfig<FMT>(pub FMT);
 
@@ -254,8 +255,8 @@ pub enum StreamBodyFromRejection {
         /// What was allowed.
         max_body_len: u64,
     },
-    /// The route has no `StreamBodyFromConfig<JsonPath>` for an extractor that needs one. The
-    /// fault is the server's, not the client's.
+    /// The route has no `StreamBodyFromConfig<JsonArrayStreamFormat>` with a path, for an
+    /// extractor that needs one. The fault is the server's, not the client's.
     MissingJsonPath,
 }
 
