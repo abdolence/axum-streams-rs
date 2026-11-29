@@ -6,12 +6,13 @@
 
 Library provides HTTP response streaming support for [axum web framework](https://github.com/tokio-rs/axum):
 - JSON array stream format
-  - Support for simple envelopes structures when you need to include your array inside some object (only for first level) 
+  - Support for envelope structures when you need to include your array inside some object, at any nested path
 - JSON lines stream format
 - CSV stream
 - Protobuf len-prefixed stream format
 - Apache Arrow IPC stream format
-- Text stream
+- Bytes stream, optionally delimited
+- Text stream, optionally delimited
 
 This type of responses are useful when you are reading huge stream of objects from some source (such as database, file, etc)
 and want to avoid huge memory allocation.
@@ -21,7 +22,7 @@ and want to avoid huge memory allocation.
 Cargo.toml:
 ```toml
 [dependencies]
-axum-streams = { version = "0.29", features=["json", "csv", "protobuf", "text", "arrow"] }
+axum-streams = { version = "0.29", features=["json", "csv", "protobuf", "bytes", "text", "arrow"] }
 ```
 
 ## Compatibility matrix
@@ -75,6 +76,42 @@ To run example use:
 # cargo run --example json-example --features json
 ```
 
+## Bytes and text
+
+The `bytes` and `text` features provide raw bytes and UTF-8 text streams. `text` enables `bytes`.
+Both write items one after another with nothing between them, unless a delimiter is set:
+
+- `with_delimiter` writes the delimiter after every item (`a\nb\n`);
+- `with_separator` writes the delimiter between items (`a\nb`).
+
+Items are not escaped, so an item that holds the delimiter is split in two when the body is decoded.
+
+Bytes items are anything that implements `AsRef<[u8]>`, such as `Bytes` and `Vec<u8>`. The response
+`Content-Type` is `application/octet-stream` unless `StreamBodyAsOptions::content_type` sets another:
+
+```rust
+async fn test_bytes_stream() -> impl IntoResponse {
+  StreamBodyAs::bytes(
+    BytesStreamFormat::new().with_delimiter("\n"),
+    source_bytes_stream(),
+  )
+}
+```
+
+`StreamBodyAs::text` keeps writing undelimited text. A delimited text response goes through
+`StreamBodyAs::new` with a configured `TextStreamFormat`, which takes a stream of `Result` items:
+
+```rust
+async fn test_delimited_text_stream() -> impl IntoResponse {
+  StreamBodyAs::new(
+    TextStreamFormat::new().with_delimiter("\n"),
+    source_text_stream().map(Ok::<_, axum::Error>),
+  )
+}
+```
+
+Full example available [here](examples/bytes-text-example.rs).
+
 ## Receiving a streamed request body
 
 The mirror of the response side: an extractor that decodes an upload into a stream of items, so
@@ -102,8 +139,21 @@ let app = Router::new()
 ```
 
 There is one alias per format: `JsonNlStreamFrom`, `JsonArrayStreamFrom`, `CsvStreamFrom`,
-`ProtobufStreamFrom`, `ArrowIpcStreamFrom`. Text has no inbound counterpart, because its framing
-writes no delimiter and cannot be split back into items.
+`ProtobufStreamFrom`, `ArrowIpcStreamFrom`, `BytesStreamFrom` and `TextStreamFrom`.
+
+`BytesStreamFrom` yields `Bytes` and accepts any `Content-Type`, and `TextStreamFrom` yields `String`
+and accepts `text/plain`. Without a delimiter there is nothing to split on, so the body arrives in
+frames of `max_obj_len` bytes (one MiB by default) and the last frame is whatever is left. To split
+on a delimiter, attach a configured format to the route as described under
+[Configuring the format](#configuring-the-format):
+
+```rust
+Router::new()
+    .route("/ingest", post(ingest))
+    .layer(Extension(StreamBodyFromConfig::new(
+        TextStreamFormat::new().with_delimiter("\n"),
+    )))
+```
 
 ### Errors arrive in two places
 
@@ -116,10 +166,11 @@ Everything else reaches the handler as an error item, because by then the handle
 the stream. `StreamBodyFromError` implements `IntoResponse`, so `item?` produces the right
 status, provided the handler has not already begun writing its response.
 
-Whether one bad record ends the stream depends on the format. JSON Lines and CSV frame records
-independently, so a record that fails to deserialise is reported and reading continues. A JSON
-array, protobuf stream or Arrow stream cannot resynchronise after a bad record, so the first one
-ends the stream.
+Whether one bad record ends the stream depends on the format. JSON Lines, CSV, bytes and text frame
+records independently, so a record that fails to decode is reported and reading continues. A JSON
+array element that is valid JSON but does not deserialise is reported the same way. A JSON syntax
+error, a bad protobuf record or a bad Arrow record cannot be resynchronised, so the first one ends
+the stream.
 
 ### Configuring the format
 
@@ -131,6 +182,16 @@ Router::new()
     .route("/ingest", post(ingest))
     .layer(Extension(StreamBodyFromConfig::new(
         CsvStreamFormat::new(true, b';'),
+    )))
+```
+
+A JSON array nested inside other fields is read the same way, with the path of its keys:
+
+```rust
+Router::new()
+    .route("/ingest", post(ingest))
+    .layer(Extension(StreamBodyFromConfig::new(
+        JsonArrayStreamFormat::at_path(JsonPath::new(["result", "page", "items"])?),
     )))
 ```
 
@@ -309,7 +370,6 @@ You need to define both of your structures: envelope and records inside:
 #[derive(Debug, Clone, Deserialize, Serialize)]
 struct MyEnvelopeStructure {
     something_else: String,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
     data: Vec<MyItem>
 }
 
@@ -319,15 +379,25 @@ struct MyItem {
 }
 ```
 
-And use `json_array_with_envelope` instead of `json_array`.
-Have a look at [json-array-complex-structure.rs](examples/json-array-complex-structure.rs) for detail example.
+And use `json_array_with_envelope` instead of `json_array`. The array is written in place of the
+envelope's value at that field, so the field can hold an empty `Vec` and no serde attribute is needed.
 
-The support is limited:
-- Only first level of nesting is supported to avoid complex implementation with performance impact. 
-- You need either remove the target array field from `envelope` structure or use this Serde trick on the field to avoid JSON serialization issues:
+The array can sit at any depth. Pass the keys from the outermost to the array as a `JsonPath`; a single
+field name is a path of one key:
+
 ```rust
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+StreamBodyAs::json_array_with_envelope(
+    source_test_stream(),
+    envelope,
+    JsonPath::new(["result", "page", "items"])?,
+)
 ```
+
+When the envelope has no value at the path, the array is appended to the deepest object on the path
+that the envelope has, inside new objects for the keys that are missing. A value on the way to the
+path that is not an object fails the response before any byte is written.
+
+Have a look at [json-array-complex-structure.rs](examples/json-array-complex-structure.rs) for detail example.
 
 ## Licence
 Apache Software License (ASL)

@@ -81,6 +81,40 @@ impl StreamBodyAsOptions {
     }
 }
 
+/// A request body of UTF-8 text, decoded into a stream of `String`.
+///
+/// Only `text/plain` is accepted. A frame that is not valid UTF-8 is reported as an error item and
+/// the stream carries on with the next frame.
+///
+/// With no delimiter there is nothing to split on, so the body arrives in frames of at most
+/// `max_obj_len` bytes ([`DEFAULT_MAX_OBJ_LEN`](crate::DEFAULT_MAX_OBJ_LEN) unless configured),
+/// the last one holding whatever is left. To split on a delimiter, attach the format to the route:
+///
+/// ```rust,no_run
+/// use axum::extract::DefaultBodyLimit;
+/// use axum::{routing::post, Extension, Router};
+/// use axum_streams::{StreamBodyFromConfig, TextStreamFormat, TextStreamFrom};
+/// use futures::StreamExt;
+///
+/// async fn ingest(mut lines: TextStreamFrom) -> String {
+///     let mut count = 0;
+///     while let Some(line) = lines.next().await {
+///         if line.is_ok() {
+///             count += 1;
+///         }
+///     }
+///     format!("{count}")
+/// }
+///
+/// let app: Router = Router::new()
+///     .route("/ingest", post(ingest))
+///     .layer(Extension(StreamBodyFromConfig::new(
+///         TextStreamFormat::new().with_delimiter("\n"),
+///     )))
+///     .layer(DefaultBodyLimit::disable());
+/// ```
+pub type TextStreamFrom = crate::StreamBodyFrom<TextStreamFormat, String>;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -129,5 +163,32 @@ mod tests {
         let body = res.bytes().await.unwrap().to_vec();
 
         assert_eq!(body, expected_text_buf);
+    }
+
+    #[tokio::test]
+    async fn serialize_delimited_text_stream_format() {
+        let test_stream =
+            stream::iter(vec!["alpha", "beta", "gamma"].into_iter().map(String::from));
+
+        let app = Router::new().route(
+            "/",
+            get(|| async {
+                StreamBodyAs::new(
+                    TextStreamFormat::new().with_delimiter("\n"),
+                    test_stream.map(Ok::<_, axum::Error>),
+                )
+            }),
+        );
+
+        let client = TestClient::new(app).await;
+
+        let res = client.get("/").send().await.unwrap();
+        assert_eq!(
+            res.headers()
+                .get("content-type")
+                .and_then(|h| h.to_str().ok()),
+            Some("text/plain; charset=utf-8")
+        );
+        assert_eq!(res.bytes().await.unwrap().as_ref(), b"alpha\nbeta\ngamma\n");
     }
 }

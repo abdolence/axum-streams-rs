@@ -7,6 +7,7 @@
 //! - CSV stream format
 //! - Protobuf len-prefixed stream format
 //! - Arrow IPC stream format
+//! - Bytes stream format
 //! - Text stream format
 //!
 //! [JSON Streaming](https://en.wikipedia.org/wiki/JSON_streaming) is a term referring to streaming a
@@ -19,7 +20,7 @@
 //!
 //! The same formats work the other way round. [`StreamBodyFrom`] and its per-format aliases
 //! ([`JsonNlStreamFrom`], [`JsonArrayStreamFrom`], [`CsvStreamFrom`], [`ProtobufStreamFrom`],
-//! [`ArrowIpcStreamFrom`]) are extractors that decode an upload into a stream of items, so a
+//! [`ArrowIpcStreamFrom`], [`BytesStreamFrom`], [`TextStreamFrom`]) are extractors that decode an upload into a stream of items, so a
 //! handler processes a body of any size a record at a time.
 //!
 //! A route taking one needs `.layer(DefaultBodyLimit::disable())`: a streaming upload is
@@ -31,6 +32,8 @@
 //! # Example
 //!
 //! ```rust
+//! # #[cfg(all(feature = "json", feature = "csv"))]
+//! # mod example {
 //! use axum::{
 //!     Router,
 //!     routing::get,
@@ -74,7 +77,41 @@
 //!     //), my_source_stream())
 //! }
 //!
+//! # }
+//! # fn main() {}
 //! ```
+//!
+//! # Bytes and text
+//!
+//! The `bytes` and `text` features stream raw bytes and UTF-8 text. Items are written one after
+//! another with nothing between them, unless the format sets a delimiter:
+//! [`BytesStreamFormat::with_delimiter`] writes it after every item, and
+//! [`BytesStreamFormat::with_separator`] between items. Items are not escaped, so an item that
+//! holds the delimiter is split in two when the body is decoded.
+//!
+//! `StreamBodyAs::text` writes undelimited text. A delimited text response goes through
+//! [`StreamBodyAs::new`] with a configured [`TextStreamFormat`]:
+//!
+//! ```rust
+//! # #[cfg(feature = "text")]
+//! # fn example() {
+//! use axum_streams::*;
+//! use futures::StreamExt;
+//!
+//! let lines = futures::stream::iter(["first".to_string(), "second".to_string()]);
+//! let body = StreamBodyAs::new(
+//!     TextStreamFormat::new().with_delimiter("\n"),
+//!     lines.map(Ok::<_, axum::Error>),
+//! );
+//! # }
+//! ```
+//!
+//! # JSON array inside an object
+//!
+//! `StreamBodyAs::json_array_with_envelope` writes the array in place of the envelope's value at
+//! a path of object keys. A single key is a path of its own; for deeper arrays pass a [`JsonPath`],
+//! such as `JsonPath::new(["result", "page", "items"])`.
+//!
 //! # Observing stream errors
 //!
 //! An error occurring mid-stream cannot become an HTTP status code, since the status and
@@ -118,6 +155,7 @@
     feature = "csv",
     feature = "protobuf",
     feature = "arrow",
+    feature = "bytes",
     feature = "text"
 ))]
 mod stream_encoding;
@@ -139,13 +177,10 @@ pub use stream_body_from::{
 mod progress;
 pub use progress::{StreamBodyAsProgressHandler, StreamBodyOutcome, StreamProgress};
 
-mod envelope;
-pub use envelope::*;
-
 #[cfg(feature = "json")]
 mod json_formats;
 #[cfg(feature = "json")]
-pub use json_formats::{JsonArrayStreamFormat, JsonArrayStreamFrom};
+pub use json_formats::{EmptyJsonPathError, JsonArrayStreamFormat, JsonArrayStreamFrom, JsonPath};
 #[cfg(feature = "json")]
 pub use json_formats::{JsonNewLineStreamFormat, JsonNlStreamFrom};
 
@@ -157,10 +192,15 @@ pub use csv_format::{CsvStreamFormat, CsvStreamFrom};
 // Re-exported through core so that only one `csv` version is ever in play.
 pub use http_streams_core::{QuoteStyle, Terminator};
 
+#[cfg(feature = "bytes")]
+mod bytes_format;
+#[cfg(feature = "bytes")]
+pub use bytes_format::{BytesStreamFormat, BytesStreamFrom};
+
 #[cfg(feature = "text")]
 mod text_format;
 #[cfg(feature = "text")]
-pub use text_format::TextStreamFormat;
+pub use text_format::{TextStreamFormat, TextStreamFrom};
 
 #[cfg(feature = "protobuf")]
 mod protobuf_format;
@@ -172,5 +212,15 @@ mod arrow_format;
 #[cfg(feature = "arrow")]
 pub use arrow_format::{ArrowIpcStreamFrom, ArrowRecordBatchIpcStreamFormat};
 
-#[cfg(test)]
+#[cfg(all(
+    test,
+    any(
+        feature = "json",
+        feature = "csv",
+        feature = "protobuf",
+        feature = "arrow",
+        feature = "bytes",
+        feature = "text"
+    )
+))]
 mod test_client;

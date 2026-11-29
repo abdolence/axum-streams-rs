@@ -17,4 +17,9 @@ jobs:
           profile: minimal
           toolchain: stable
           components: rustfmt, clippy
-      - run: cargo fmt -- --check && cargo clippy --all-features -- -Dwarnings && cargo clippy --no-default-features -- -Dwarnings && cargo test --all-features
+      - run: cargo fmt -- --check
+      - run: |
+          for features in "--all-features" "--no-default-features" "--features bytes" "--features text" "--features json"; do
+            cargo clippy $features -- -Dwarnings
+            cargo test $features
+          done

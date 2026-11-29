@@ -303,6 +303,48 @@ async fn the_default_body_limit_is_honoured() {
     );
 }
 
+/// An array nested inside other fields is read by attaching a path to the route; the fields
+/// around it are skipped.
+#[tokio::test]
+async fn json_array_at_a_nested_path_is_read_through_the_route_config() {
+    let body = br#"{"status":"ok","result":{"page":{"items":[{"id":1,"name":"one"},{"id":2,"name":"two"}]}},"next":null}"#;
+    let mut req = request("application/json", vec![body.to_vec()]);
+    req.extensions_mut()
+        .insert(StreamBodyFromConfig::new(JsonArrayStreamFormat::at_path(
+            JsonPath::new(["result", "page", "items"]).unwrap(),
+        )));
+
+    let extracted = <JsonArrayStreamFrom<Item> as FromRequest<()>>::from_request(req, &())
+        .await
+        .expect("extraction must succeed");
+
+    let got: Vec<Item> = extracted
+        .map(|r| r.expect("no item may fail"))
+        .collect()
+        .await;
+    assert_eq!(got, items());
+}
+
+/// An element that is valid JSON of the wrong shape does not end the array, unlike a syntax
+/// error.
+#[tokio::test]
+async fn a_json_array_element_of_the_wrong_shape_is_reported_and_the_stream_continues() {
+    let body = br#"[{"id":1,"name":"one"},{"id":"x"},{"id":2,"name":"two"}]"#;
+
+    let extracted = <JsonArrayStreamFrom<Item> as FromRequest<()>>::from_request(
+        request("application/json", vec![body.to_vec()]),
+        &(),
+    )
+    .await
+    .unwrap();
+
+    let got: Vec<Result<Item, StreamBodyFromError>> = extracted.collect().await;
+    assert_eq!(got.len(), 3);
+    assert_eq!(got[0].as_ref().unwrap(), &items()[0]);
+    assert_eq!(got[1].as_ref().err().unwrap().status(), 400);
+    assert_eq!(got[2].as_ref().unwrap(), &items()[1]);
+}
+
 /// Protobuf and Arrow were the two formats with no extractor coverage, and they are exactly
 /// the ones whose framing carries state across chunks.
 mod binary {

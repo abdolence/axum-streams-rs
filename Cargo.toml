@@ -11,7 +11,7 @@ license = "Apache-2.0"
 name = "axum-streams"
 readme = "README.md"
 include = ["Cargo.toml", "src/**/*.rs", "README.md", "LICENSE"]
-version = "0.30.0"
+version = "0.31.0"
 
 [badges]
 maintenance = { status = "actively-developed" }
@@ -22,7 +22,7 @@ path = "src/lib.rs"
 
 [dependencies]
 axum = { version = "0.8", default-features = false }
-http-streams-core = { version = "0.3" }
+http-streams-core = { git = "https://github.com/abdolence/http-streams-core-rs", branch = "feat/bytes-text-and-nested-json" }
 bytes = "1"
 http = "1"
 http-body = "1"
@@ -45,7 +45,8 @@ json = ["dep:serde", "dep:serde_json", "http-streams-core/json"]
 csv = ["dep:csv", "dep:serde", "http-streams-core/csv"]
 protobuf = ["dep:prost", "http-streams-core/protobuf"]
 arrow = ["dep:arrow", "http-streams-core/arrow"]
-text = ["http-streams-core/text"]
+bytes = ["http-streams-core/bytes"]
+text = ["bytes", "http-streams-core/text"]
 tracing = ["dep:tracing", "http-streams-core/tracing"]
 
 [dev-dependencies]
@@ -85,6 +86,11 @@ required-features = ["protobuf"]
 [[example]]
 name = "text-example"
 path = "examples/text-example.rs"
+required-features = ["text"]
+
+[[example]]
+name = "bytes-text-example"
+path = "examples/bytes-text-example.rs"
 required-features = ["text"]
 
 [[example]]

@@ -17,8 +17,18 @@ struct MyItem {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 struct MyEnvelopeStructure {
     other_field: String,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    my_array: Vec<MyItem>,
+    result: MyResultStructure,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+struct MyResultStructure {
+    page: MyPageStructure,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+struct MyPageStructure {
+    number: u32,
+    items: Vec<MyItem>,
 }
 
 fn source_test_stream() -> impl Stream<Item = MyItem> {
@@ -35,9 +45,19 @@ fn source_test_stream() -> impl Stream<Item = MyItem> {
 async fn test_json_array_stream() -> impl IntoResponse {
     let envelope = MyEnvelopeStructure {
         other_field: "test".to_string(),
-        my_array: Vec::new(),
+        result: MyResultStructure {
+            page: MyPageStructure {
+                number: 1,
+                items: Vec::new(),
+            },
+        },
     };
-    StreamBodyAs::json_array_with_envelope(source_test_stream(), envelope, "my_array")
+    // The array replaces `result.page.items` in the envelope
+    StreamBodyAs::json_array_with_envelope(
+        source_test_stream(),
+        envelope,
+        JsonPath::new(["result", "page", "items"]).unwrap(),
+    )
 }
 
 #[tokio::main]
