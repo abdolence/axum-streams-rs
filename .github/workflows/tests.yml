@@ -33,4 +33,4 @@ jobs:
         with:
           profile: minimal
           toolchain: "1.88"
-      - run: cargo check --all-features --all-targets
+      - run: cargo +1.88 check --all-features --all-targets
