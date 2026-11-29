@@ -40,7 +40,7 @@ fn into_axum_error(err: StreamError) -> axum::Error {
 }
 
 /// Encodes a stream of items into body bytes with `format`.
-pub(crate) fn encode_items<'b, T, FMT>(
+pub fn encode_items<'b, T, FMT>(
     format: &FMT,
     stream: BoxStream<'b, Result<T, axum::Error>>,
 ) -> BoxStream<'b, Result<axum::body::Bytes, axum::Error>>
@@ -57,7 +57,7 @@ where
 
 /// The response headers of a body encoded by `format`: its `Content-Type`, unless
 /// [`StreamBodyAsOptions::content_type`] overrides it.
-pub(crate) fn content_type_headers(
+pub fn content_type_headers(
     format: &impl StreamFormat,
     options: &StreamBodyAsOptions,
 ) -> Option<HeaderMap> {
